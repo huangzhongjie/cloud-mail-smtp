@@ -1,17 +1,4 @@
 //! IMAP4rev1 服务端：把 cloud-mail 的收件 / 发件记录翻译为 IMAP 协议。
-//!
-//! 登录透传 cloud-mail 账号：用户名为 cloud-mail 登录邮箱，密码为 cloud-mail 密码。
-//! 邮箱（文件夹）映射：
-//! - `user@example.com`（多邮箱）：`INBOX` / `Sent`（全部邮箱聚合）
-//!   + 每个邮箱 `<邮箱地址>`（收件）/ `Sent:<邮箱地址>`（发件）
-//! - `user@example.com*`（单邮箱）：只暴露该邮箱的 `INBOX` / `Sent`
-//!
-//! 支持的指令：CAPABILITY / NOOP / LOGOUT / ID / LOGIN / AUTHENTICATE / STARTTLS /
-//! SELECT / EXAMINE / STATUS / LIST / LSUB / SUBSCRIBE / UNSUBSCRIBE / CHECK /
-//! CLOSE / EXPUNGE / FETCH / SEARCH / STORE / UID / IDLE / NAMESPACE / ENABLE。
-//!
-//! 不支持（不本地抵销、不落盘，指令直接失败）：文件夹操作（CREATE/DELETE/RENAME/COPY/MOVE/APPEND）、
-//! 清除 `\Seen`（cloud-mail 无“标记未读”接口）、`\Answered`、草稿、自定义关键词、CONDSTORE / QRESYNC。
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -29,9 +16,6 @@ use crate::registry::Registry;
 use crate::store::{Folder, LoginMode, Store};
 use crate::util::*;
 
-// ---------- 入口 ----------
-
-/// 处理一条 IMAP 连接。`implicit_tls` 为 true 时连接已由监听层完成 TLS 握手。
 pub async fn serve(
     stream: Box<dyn AsyncStream>,
     registry: Arc<Registry>,
@@ -57,9 +41,6 @@ pub async fn serve(
     }
 }
 
-// ---------- 词法分析 ----------
-
-/// 解析后的命令参数：原子、字符串（quoted / literal）、括号列表。
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Atom(String),
@@ -75,7 +56,6 @@ impl Tok {
         }
     }
 
-    /// 取字符串值（原子或字符串都视作字符串）。
     fn string(&self) -> Option<String> {
         match self {
             Tok::Atom(s) | Tok::Str(s) => Some(s.clone()),
@@ -151,7 +131,6 @@ fn parse_tok(c: &[char], pos: &mut usize) -> Option<Tok> {
             Some(Tok::Str(s))
         }
         _ => {
-            // 原子：`[ ... ]` 内部允许空格与括号（如 BODY[HEADER.FIELDS (FROM TO)]）
             let mut s = String::new();
             let mut bracket = 0i32;
             while *pos < c.len() {
@@ -179,7 +158,6 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::Other, e.to_string())
 }
 
-/// 去掉 IMAP 响应文本中的换行，避免响应被注入。
 fn sanitize_text(s: &str) -> String {
     s.chars()
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
@@ -187,24 +165,21 @@ fn sanitize_text(s: &str) -> String {
         .collect()
 }
 
-// ---------- 会话 ----------
+fn is_trash_folder_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Trash") || name == "回收站"
+}
 
 struct Session {
     registry: Arc<Registry>,
     conn: Conn,
     tls: Option<TlsAcceptor>,
-    /// 当前连接是否已处于 TLS 之下
     tls_active: bool,
     authed: bool,
-    /// 认证成功后的用户共享状态
     store: Option<Arc<Store>>,
-    /// 登录模式（用户名带 `*` 为单邮箱）
     mode: LoginMode,
     selected: Option<Folder>,
     read_only: bool,
-    /// 客户端视角下的邮箱内容（按 emailId 升序），下标+1 即 IMAP 序号
     known: Vec<u64>,
-    /// 上次告知客户端的标志（用于增量发送 FETCH FLAGS）
     known_flags: HashMap<u64, Vec<String>>,
 }
 
@@ -233,12 +208,10 @@ impl Session {
         v.join(" ")
     }
 
-    /// 已认证会话的共享状态。
     fn st(&self) -> &Arc<Store> {
         self.store.as_ref().expect("authenticated session has store")
     }
 
-    /// 透传登录 cloud-mail 账号（用户名可带 `*` 后缀表示单邮箱模式）。
     async fn do_login(&mut self, user: &str, pass: &str) -> Result<(), String> {
         let (store, mode) = match self.registry.login(user, pass).await {
             Ok(v) => v,
@@ -297,7 +270,6 @@ impl Session {
             let cmd = toks[1].atom().unwrap_or("").to_ascii_uppercase();
             let args = if toks.len() > 2 { &toks[2..] } else { &[][..] };
 
-            // 执行命令前先把邮箱变化推给客户端（IDLE 内部自己同步）
             if self.authed
                 && self.selected.is_some()
                 && !matches!(cmd.as_str(), "IDLE" | "LOGOUT" | "CLOSE")
@@ -312,7 +284,6 @@ impl Session {
         }
     }
 
-    /// 读取完整命令：把 `{n}` 字面量读入并转成 quoted 字符串，便于后续词法分析。
     async fn read_full_command(&mut self, mut line: Vec<u8>) -> io::Result<Vec<u8>> {
         let mut out: Vec<u8> = Vec::new();
         loop {
@@ -323,7 +294,6 @@ impl Session {
                 if let Some(open) = trimmed.rfind('{') {
                     let inner = trimmed[open + 1..trimmed.len() - 1].trim_end_matches('+');
                     if let Ok(n) = inner.parse::<usize>() {
-                        // 限制 16MB，防止恶意超大 literal
                         if n <= 16 * 1024 * 1024 {
                             out.extend_from_slice(trimmed[..open].as_bytes());
                             let lit = self.conn.read_exact_n(n).await?;
@@ -353,8 +323,6 @@ impl Session {
         Ok(out)
     }
 
-    // ---------- 命令分发 ----------
-
     async fn dispatch(&mut self, tag: &str, cmd: &str, args: &[Tok]) -> io::Result<bool> {
         let needs_auth = !matches!(
             cmd,
@@ -380,7 +348,6 @@ impl Session {
                 self.ok(tag, "CAPABILITY completed").await?;
             }
             "NOOP" => {
-                // 客户端主动同步（部分客户端的「刷新/获取新邮件」）：立即拉取最新邮件
                 self.sync_selected().await?;
                 self.ok(tag, "NOOP completed").await?;
             }
@@ -434,7 +401,6 @@ impl Session {
                     self.send(&format!("{} OK Begin TLS negotiation now\r\n", tag))
                         .await?;
                     self.upgrade_tls().await?;
-                    // RFC 3501：STARTTLS 后必须重新开始（清空认证与选中状态）
                     self.authed = false;
                     self.store = None;
                     self.mode = LoginMode::Multi;
@@ -452,12 +418,15 @@ impl Session {
             "STATUS" => self.cmd_status(tag, args).await?,
             "LIST" | "LSUB" => self.cmd_list(tag, args, cmd == "LSUB").await?,
             "SUBSCRIBE" | "UNSUBSCRIBE" => self.ok(tag, &format!("{} completed", cmd)).await?,
-            "CREATE" | "DELETE" | "RENAME" | "APPEND" | "COPY" | "MOVE" => {
+            "CREATE" | "DELETE" | "RENAME" | "APPEND" => {
                 self.no(
                     tag,
-                    &format!("{} not supported (cloud-mail has no folders)", cmd),
+                    &format!("{} not supported (cloud-mail has no custom folders)", cmd),
                 )
                 .await?
+            }
+            "COPY" | "MOVE" => {
+                self.cmd_copy_move(tag, false, args, cmd == "MOVE").await?
             }
             "CLOSE" => self.cmd_close(tag).await?,
             "EXPUNGE" => self.cmd_expunge(tag, false, None).await?,
@@ -480,11 +449,7 @@ impl Session {
                         self.cmd_expunge(tag, true, set.as_deref()).await?
                     }
                     "COPY" | "MOVE" => {
-                        self.no(
-                            tag,
-                            &format!("UID {} not supported (no folders)", sub),
-                        )
-                        .await?
+                        self.cmd_copy_move(tag, true, rest, sub == "MOVE").await?
                     }
                     _ => self.bad(tag, "Unknown UID subcommand").await?,
                 }
@@ -578,10 +543,6 @@ impl Session {
         Ok(())
     }
 
-    // ---------- SELECT / STATUS / LIST ----------
-
-    /// 客户端主动同步时拉取当前选中文件夹的最新邮件，并在仅追加新邮件时推送 `* N EXISTS`。
-    /// （节流 5 秒，失败不报错；删除/重排不在这里改序号，等下次 SELECT。）
     async fn sync_selected(&mut self) -> io::Result<()> {
         if !self.authed {
             return Ok(());
@@ -596,7 +557,6 @@ impl Session {
         }
         if let Some(snap) = store.snapshot(key) {
             let ids: Vec<u64> = snap.items.iter().map(|i| i.email_id).collect();
-            // 只在原有序号前缀不变（纯追加新邮件）时更新，避免序号错位
             if ids.len() > self.known.len() && ids[..self.known.len()] == self.known[..] {
                 self.known = ids;
                 self.send(&format!("* {} EXISTS\r\n", self.known.len()))
@@ -616,7 +576,6 @@ impl Session {
             Some(f) => f,
             None => return self.no(tag, "Mailbox does not exist").await,
         };
-        // 客户端 SELECT 也算一次同步：先抄一下最新邮件（节流 5 秒；无快照时交给 ensure_snapshot 全量拉）
         store.sync_on_demand(folder.key).await;
         let snap = match store.ensure_snapshot(folder.key).await {
             Ok(s) => s,
@@ -656,8 +615,6 @@ impl Session {
             Some(f) => f,
             None => return self.no(tag, "Mailbox does not exist").await,
         };
-        // RFC 3501 规定状态项用括号包裹 `(MESSAGES UNSEEN ...)`，但少数客户端会省略括号
-        // 直接跟项目列表（`STATUS INBOX MESSAGES`），两种写法都接受，避免返回空 `()`。
         let want: Vec<String> = match args.get(1) {
             Some(Tok::List(l)) => l
                 .iter()
@@ -671,7 +628,6 @@ impl Session {
                 .collect(),
             None => Vec::new(),
         };
-        // 客户端 STATUS 也是同步：先抄一下最新邮件（节流 5 秒）
         store.sync_on_demand(folder.key).await;
         let (messages, unseen, uidnext, uidvalidity, sizes) =
             match store.ensure_snapshot(folder.key).await {
@@ -683,8 +639,6 @@ impl Session {
                     s.items.iter().map(|i| i.approx_size()).sum::<u64>(),
                 ),
                 Err(e) => {
-                    // 快照抓取失败（云端瞬时故障等）时退化为一次轻量探测，
-                    // 至少返回邮件总数，而不是直接 NO 导致客户端显示不出收件箱总数。
                     warn!("STATUS {} 快照失败（{}），改轻量探测总数", folder.name, e);
                     match store.probe_total(folder.key).await {
                         Ok(total) => (total as usize, 0, 1, 1, 0),
@@ -708,8 +662,6 @@ impl Session {
                 _ => {}
             }
         }
-        // 回显客户端发来的邮箱名（保留大小写），严格按原字符串比对 STATUS 响应的客户端
-        // 也能识别出这是它请求的邮箱。
         let echo = if name.is_empty() { folder.name.clone() } else { name };
         self.send(&format!(
             "* STATUS {} ({})\r\n",
@@ -737,19 +689,26 @@ impl Session {
         for f in &folders {
             let name = &f.name;
             if imap_wildcard_match(&pattern, name, '/') || imap_wildcard_match(&upper, name, '/') {
-                // 当前文件夹命名是扁平的（`<地址>` / `Sent:<地址>`），保留子文件夹判断以兼容嵌套名
                 let prefix = format!("{}/", name);
                 let has_children = folders
                     .iter()
                     .any(|c| c.name.len() > prefix.len() && c.name.starts_with(&prefix));
+                let mut attrs = Vec::new();
+                attrs.push(if has_children {
+                    "\\HasChildren"
+                } else {
+                    "\\HasNoChildren"
+                });
+                if is_trash_folder_name(name) {
+                    attrs.push("\\Trash");
+                }
+                if name.eq_ignore_ascii_case("Sent") || name.starts_with("Sent:") {
+                    attrs.push("\\Sent");
+                }
                 self.send(&format!(
                     "* {} ({}) \"/\" {}\r\n",
                     verb,
-                    if has_children {
-                        "\\HasChildren"
-                    } else {
-                        "\\HasNoChildren"
-                    },
+                    attrs.join(" "),
                     imap_quoted(name)
                 ))
                 .await?;
@@ -758,9 +717,6 @@ impl Session {
         self.ok(tag, &format!("{} completed", verb)).await
     }
 
-    // ---------- 视图同步 ----------
-
-    /// 对比客户端已知快照与最新快照，发送 EXPUNGE / EXISTS / FETCH FLAGS。
     async fn sync_view(&mut self) -> io::Result<()> {
         let key = match &self.selected {
             Some(f) => f.key,
@@ -773,7 +729,6 @@ impl Session {
         };
         let new_uids: Vec<u64> = snap.items.iter().map(|i| i.email_id).collect();
 
-        // 1) 已移除的邮件 → EXPUNGE
         let new_set: HashSet<u64> = new_uids.iter().copied().collect();
         let mut i = 0;
         while i < self.known.len() {
@@ -787,7 +742,6 @@ impl Session {
             }
         }
 
-        // 2) 新增的邮件 → EXISTS
         let known_set: HashSet<u64> = self.known.iter().copied().collect();
         let mut added = 0usize;
         for uid in &new_uids {
@@ -802,7 +756,6 @@ impl Session {
             self.send(&format!("* {} EXISTS\r\n", n)).await?;
         }
 
-        // 3) 标志变化 → FETCH FLAGS
         for it in &snap.items {
             let seq = match self.known.binary_search(&it.email_id) {
                 Ok(idx) => idx + 1,
@@ -827,7 +780,6 @@ impl Session {
         Ok(())
     }
 
-    /// 把 IMAP 序列号 / UID 集合解析为 `(序号, uid)` 列表。
     fn resolve_set(&self, set: &str, uid_mode: bool) -> Option<Vec<(u32, u64)>> {
         let mut out = Vec::new();
         if uid_mode {
@@ -849,8 +801,6 @@ impl Session {
         }
         Some(out)
     }
-
-    // ---------- FETCH ----------
 
     async fn cmd_fetch(&mut self, tag: &str, uid_mode: bool, args: &[Tok]) -> io::Result<()> {
         let set = match args.first().and_then(|t| t.string()) {
@@ -875,13 +825,11 @@ impl Session {
             None => return self.ok(tag, "FETCH completed").await,
         };
 
-        // 需要正文（而非仅头部）时才下载附件
         let need_full = items.iter().any(|i| match i {
             FetchItem::Body { section, .. } => !section.is_header_only(),
             FetchItem::Rfc822 | FetchItem::Rfc822Text => true,
             _ => false,
         });
-        // 非 PEEK 的正文读取会把邮件标记为已读
         let mark_seen = items.iter().any(|i| match i {
             FetchItem::Body {
                 peek,
@@ -891,14 +839,6 @@ impl Session {
             FetchItem::Rfc822 | FetchItem::Rfc822Text => true,
             _ => false,
         });
-        // 快照里是摘要（full=0）；若本次 FETCH 需要 BODYSTRUCTURE/SIZE/正文/头，
-        // 先并发预取所有涉及的完整记录（FLAGS/UID/INTERNALDATE 不会发云端请求）。
-        //
-        // 注意：ENVELOPE **不**在此列。ENVELOPE 需要的日期/主题/收件人/发件人摘要里都有，
-        // 缺的只有真实的 Message-ID / In-Reply-To（摘要接口不返回）→ 用稳定的合成
-        // Message-ID `cloudmail.<emailId>@<域>` 代替（与 `msgid_keys` 一致，回复仍能匹配）。
-        // 否则客户端列举邮箱（如 Thunderbird 打开文件夹）会为每封邮件发一次 full=1 请求，
-        // 而 /email/list 每次调用服务端都要 count(*) 扫全表，读取量爆炸。
         let need_full_item = items.iter().any(|it| {
             matches!(
                 it,
@@ -933,7 +873,6 @@ impl Session {
             if mark_seen {
                 let _ = store.set_seen(&[uid]).await;
             }
-            // 需要元数据/正文时用完整记录渲染（已在上面并发预取，命中缓存很快）
             let full_item: Option<Arc<EmailItem>> = if need_full_item {
                 match store.full_item(&item).await {
                     Ok(f) => Some(f),
@@ -955,9 +894,6 @@ impl Session {
             let mut out: Vec<u8> = Vec::with_capacity(512);
             out.extend_from_slice(format!("* {} FETCH (", seq).as_bytes());
             let mut first = true;
-            // RFC 3501 §6.4.8：UID FETCH 的响应必须始终隐含返回 UID 数据项，
-            // 即使客户端没有显式请求。Geary 等客户端靠它建立邮件标识，
-            // 缺失时会丢弃整批结果（表现为连上后不显示邮件）。
             if uid_mode && !items.iter().any(|it| matches!(it, FetchItem::Uid)) {
                 push_atom(&mut out, &mut first, &format!("UID {}", uid));
             }
@@ -1042,8 +978,6 @@ impl Session {
         .await
     }
 
-    // ---------- STORE ----------
-
     async fn cmd_store(&mut self, tag: &str, uid_mode: bool, args: &[Tok]) -> io::Result<()> {
         let set = match args.first().and_then(|t| t.string()) {
             Some(s) => s,
@@ -1073,8 +1007,6 @@ impl Session {
             _ => return self.bad(tag, "Missing flags").await,
         }
 
-        // cloud-mail 不具备的状态直接拒绝，不假装成功：
-        // 1) 无“标记未读”（不能清除 \Seen）；2) 无“已回复”（不支持 \Answered）。
         if requested.iter().any(|f| f == "\\ANSWERED") {
             return self
                 .no(tag, "[UNSUPPORTED] cloud-mail does not support \\Answered")
@@ -1132,7 +1064,6 @@ impl Session {
                 ),
             };
 
-            // 清空 \Seen 的路径已在上面拒绝，这里只会是“标记已读”
             if new_seen && !cur_seen {
                 let _ = store.set_seen(&[uid]).await;
             }
@@ -1143,7 +1074,6 @@ impl Session {
                 store.set_deleted(&[uid], new_deleted);
             }
 
-            // 关键词（自定义标签）cloud-mail 无法保存，同样忽略不回报
             let mut flags: Vec<String> = Vec::new();
             if new_seen {
                 flags.push("\\Seen".to_string());
@@ -1175,8 +1105,6 @@ impl Session {
         )
         .await
     }
-
-    // ---------- SEARCH ----------
 
     async fn cmd_search(&mut self, tag: &str, uid_mode: bool, args: &[Tok]) -> io::Result<()> {
         let mut p = SearchParser { toks: args, pos: 0 };
@@ -1239,8 +1167,6 @@ impl Session {
         .await
     }
 
-    // ---------- EXPUNGE / CLOSE ----------
-
     async fn cmd_expunge(
         &mut self,
         tag: &str,
@@ -1259,7 +1185,6 @@ impl Session {
             Some(s) => s,
             None => return self.ok(tag, "EXPUNGE completed").await,
         };
-        // 仅限 UID EXPUNGE 指定的范围
         let filter: HashSet<u64> = match (uid_mode, uid_set) {
             (true, Some(s)) => {
                 let max = self.known.last().copied().unwrap_or(0);
@@ -1279,7 +1204,20 @@ impl Session {
         if ids.is_empty() {
             return self.ok(tag, "EXPUNGE completed").await;
         }
-        if let Err(e) = store.api.delete(&ids).await {
+
+        let in_trash = self
+            .selected
+            .as_ref()
+            .map(|f| is_trash_folder_name(&f.name))
+            .unwrap_or(false);
+
+        let result = if in_trash {
+            store.api.permanent_delete(&ids).await
+        } else {
+            store.api.delete(&ids).await
+        };
+
+        if let Err(e) = result {
             return self.no(tag, &format!("Delete failed: {}", e)).await;
         }
         store.remove_items(&ids);
@@ -1314,8 +1252,21 @@ impl Session {
                     .map(|i| i.email_id)
                     .collect();
                 if !ids.is_empty() {
-                    let _ = store.api.delete(&ids).await;
-                    store.remove_items(&ids);
+                    let in_trash = self
+                        .selected
+                        .as_ref()
+                        .map(|f| is_trash_folder_name(&f.name))
+                        .unwrap_or(false);
+                    let res = if in_trash {
+                        store.api.permanent_delete(&ids).await
+                    } else {
+                        store.api.delete(&ids).await
+                    };
+                    if let Err(e) = res {
+                        warn!("CLOSE 删除失败: {}", e);
+                    } else {
+                        store.remove_items(&ids);
+                    }
                 }
             }
         }
@@ -1326,7 +1277,90 @@ impl Session {
         self.ok(tag, "CLOSE completed").await
     }
 
-    // ---------- IDLE ----------
+    async fn cmd_copy_move(
+        &mut self,
+        tag: &str,
+        uid_mode: bool,
+        args: &[Tok],
+        is_move: bool,
+    ) -> io::Result<()> {
+        let set = match args.first().and_then(|t| t.string()) {
+            Some(s) => s,
+            None => return self.bad(tag, "Missing sequence set").await,
+        };
+        let dest = match args.get(1).and_then(|t| t.string()) {
+            Some(s) => s,
+            None => return self.bad(tag, "Missing destination mailbox").await,
+        };
+
+        let entries = match self.resolve_set(&set, uid_mode) {
+            Some(e) => e,
+            None => return self.bad(tag, "Invalid sequence set").await,
+        };
+        let ids: Vec<u64> = entries.iter().map(|(_, uid)| *uid).collect();
+        if ids.is_empty() {
+            return self
+                .ok(
+                    tag,
+                    if uid_mode {
+                        "UID COPY/MOVE completed"
+                    } else {
+                        "COPY/MOVE completed"
+                    },
+                )
+                .await;
+        }
+
+        let selected_is_trash = self
+            .selected
+            .as_ref()
+            .map(|f| is_trash_folder_name(&f.name))
+            .unwrap_or(false);
+        let dest_is_trash = is_trash_folder_name(&dest);
+        let dest_is_inbox = dest.eq_ignore_ascii_case("INBOX");
+
+        let store = self.st().clone();
+
+        if selected_is_trash && dest_is_inbox {
+            if let Err(e) = store.api.restore(&ids).await {
+                return self.no(tag, &format!("Restore failed: {}", e)).await;
+            }
+        } else if !selected_is_trash && dest_is_trash {
+            if let Err(e) = store.api.delete(&ids).await {
+                return self.no(tag, &format!("Move to trash failed: {}", e)).await;
+            }
+        } else {
+            return self
+                .no(tag, "COPY/MOVE only supports Trash <-> INBOX")
+                .await;
+        }
+
+        if is_move && selected_is_trash != dest_is_trash {
+            let set: HashSet<u64> = ids.into_iter().collect();
+            let mut i = 0;
+            while i < self.known.len() {
+                let uid = self.known[i];
+                if set.contains(&uid) {
+                    self.send(&format!("* {} EXPUNGE\r\n", i + 1)).await?;
+                    self.known.remove(i);
+                    self.known_flags.remove(&uid);
+                } else {
+                    i += 1;
+                }
+            }
+            store.remove_items(&set.into_iter().collect::<Vec<_>>());
+        }
+
+        self.ok(
+            tag,
+            if uid_mode {
+                "UID COPY/MOVE completed"
+            } else {
+                "COPY/MOVE completed"
+            },
+        )
+        .await
+    }
 
     async fn cmd_idle(&mut self, tag: &str) -> io::Result<bool> {
         self.send("+ idling\r\n").await?;
@@ -1351,7 +1385,6 @@ impl Session {
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_secs(25 * 60)) => {
-                    // 每 25 分钟提醒一次，避免连接被中间设备静默断开
                     self.send("* OK Still here\r\n").await?;
                 }
             }
@@ -1361,8 +1394,6 @@ impl Session {
     }
 }
 
-// ---------- FETCH 数据项解析 ----------
-
 #[derive(Debug, Clone, PartialEq)]
 enum Section {
     Full,
@@ -1370,21 +1401,15 @@ enum Section {
     Text,
     HeaderFields(Vec<String>),
     HeaderFieldsNot(Vec<String>),
-    /// `BODY[1]` / `BODY[1.2]` / `BODY[1.2.MIME]` 之类的数字分区寻址
     Part { path: Vec<usize>, sub: PartSub },
     Other,
 }
 
-/// 数字分区后的后缀（`BODY[1.1.xxx]` 中的 `xxx`）。
 #[derive(Debug, Clone, PartialEq)]
 enum PartSub {
-    /// 直接取分区正文（`BODY[1.1]`）
     Data,
-    /// `BODY[1.MIME]`：该分区的 MIME 头
     Mime,
-    /// `BODY[1.TEXT]`：该分区的正文
     Text,
-    /// `BODY[1.HEADER]`：该分区的 MIME 头
     Header,
     HeaderFields(Vec<String>),
     HeaderFieldsNot(Vec<String>),
@@ -1568,7 +1593,6 @@ fn parse_section(inner: &str) -> Section {
     if let Some(rest) = strip_prefix_nocase(t, "HEADER.FIELDS") {
         return Section::HeaderFields(parse_field_list(rest));
     }
-    // 数字路径：`1`、`1.2`、`1.2.MIME`、`2.TEXT`、`1.1.HEADER.FIELDS (FROM)`
     let mut path: Vec<usize> = Vec::new();
     let mut rest = t;
     loop {
@@ -1607,7 +1631,6 @@ fn parse_section(inner: &str) -> Section {
     Section::Part { path, sub }
 }
 
-/// 忽略大小写去前缀。
 fn strip_prefix_nocase<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
         Some(&s[prefix.len()..])
@@ -1666,8 +1689,6 @@ fn push_literal(out: &mut Vec<u8>, first: &mut bool, key: &str, data: &[u8]) {
 fn has_flag(flags: &[String], f: &str) -> bool {
     flags.iter().any(|x| x.eq_ignore_ascii_case(f))
 }
-
-// ---------- SEARCH ----------
 
 enum SearchKey {
     All,
@@ -1729,7 +1750,7 @@ impl<'a> SearchParser<'a> {
             }
             Tok::Atom(a) => {
                 let up = a.to_ascii_uppercase();
-                self.pos += 1; // 先消费关键词本身
+                self.pos += 1;
                 let key = match up.as_str() {
                     "ALL" => SearchKey::All,
                     "SEEN" => SearchKey::Seen(true),
@@ -1773,10 +1794,7 @@ impl<'a> SearchParser<'a> {
                         let b = self.parse_key()?;
                         SearchKey::Or(Box::new(a), Box::new(b))
                     }
-                    _ => {
-                        // 其余视为序列号集合（如 `1:10`）
-                        SearchKey::Seq(a.clone())
-                    }
+                    _ => SearchKey::Seq(a.clone()),
                 };
                 Some(key)
             }
@@ -1858,7 +1876,6 @@ fn eval_search(k: &SearchKey, c: &SearchCtx) -> bool {
     }
 }
 
-/// 用于 SEARCH 的“头字段”文本（从邮件记录拼装）。
 fn header_text(item: &EmailItem, name: &str) -> String {
     let n = name.to_ascii_uppercase();
     let join = |v: Vec<crate::model::Addr>| {

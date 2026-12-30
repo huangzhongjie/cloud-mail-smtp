@@ -25,8 +25,6 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn new(code: i64, message: impl Into<String>) -> Self {
-        // cloud-mail 的 D1 查询失败会把整条 SQL 塞进 message（几千字符），日志不可读：
-        // 压缩空白并截断到 ~300 字符。
         let raw: String = message.into();
         let mut msg = String::with_capacity(raw.len().min(320));
         let mut last_space = false;
@@ -54,13 +52,11 @@ impl ApiError {
         }
     }
 
-    /// 是否属于云端临时故障（网络错误 / Cloudflare 5xx / D1 500 / 1102 等），可重试。
     pub fn transient(&self) -> bool {
         self.code == 0 || self.code >= 500
     }
 }
 
-/// 登录凭据（透传 cloud-mail 账号邮箱与密码，401 时自动重新登录）。
 #[derive(Clone)]
 struct Credentials {
     email: String,
@@ -85,7 +81,6 @@ pub struct ApiClient {
     login_lock: Mutex<()>,
 }
 
-/// 构造 HTTP 客户端（统一超时与 UA）。
 pub fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
@@ -95,8 +90,6 @@ pub fn build_http_client() -> reqwest::Client {
         .expect("build http client")
 }
 
-/// 透传登录：调用 cloud-mail `POST /api/login`，成功返回 JWT。
-/// 云端临时故障（Cloudflare 5xx / 1102 等）会退避重试，避免瞬时失败导致客户端登录失败。
 pub async fn api_login(
     http: &reqwest::Client,
     base_url: &str,
@@ -146,7 +139,6 @@ pub async fn api_login(
     }
 }
 
-/// 邮件列表查询参数（对应 `/api/email/list`）。
 #[derive(Debug, Clone)]
 pub struct EmailQuery {
     /// 0 收件 / 1 发件
@@ -159,11 +151,14 @@ pub struct EmailQuery {
     pub email_id: u64,
     pub size: u32,
     pub full: bool,
-    /// 搜索关键词与搜索类型（subject/content/sender/senderAddress/recipientAddress）
     pub text: Option<String>,
     pub search_type: Option<String>,
     pub start_date: Option<String>,
     pub end_date: Option<String>,
+    /// 回收站过滤：None=正常邮件；Some(1)=回收站邮件
+    pub is_del: Option<i32>,
+    /// 文件夹标识：回收站为 Some("trash")
+    pub folder: Option<String>,
 }
 
 impl Default for EmailQuery {
@@ -179,17 +174,16 @@ impl Default for EmailQuery {
             search_type: None,
             start_date: None,
             end_date: None,
+            is_del: None,
+            folder: None,
         }
     }
 }
 
-/// 发信附件（`POST /api/email/send` 的 attachments 项）。
-/// 同时带 `contentType` 与 `type`，兼容后端两个字段名（`saveSendAtt` 用 `type` 当 mimeType）。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendAttachment {
     pub filename: String,
-    /// base64 或 data URL
     pub content: String,
     pub content_type: String,
     pub size: usize,
@@ -197,7 +191,6 @@ pub struct SendAttachment {
     pub mime_type: String,
 }
 
-/// 发信请求体（字段名与 Web 前端 `mail-vue/src/layout/write/index.vue` 保持一致）。
 #[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendPayload {
@@ -209,11 +202,9 @@ pub struct SendPayload {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub bcc_email: Vec<String>,
     pub subject: String,
-    /// 邮件 HTML 正文
     pub content: String,
     #[serde(default)]
     pub text: String,
-    /// "" 新邮件 / "reply" 回复
     #[serde(default)]
     pub send_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,23 +228,19 @@ impl ApiClient {
         })
     }
 
-    /// 写入外部透传登录拿到的 JWT。
     pub async fn set_token(&self, token: String) {
         *self.token.write().await = Some(token);
     }
 
-    /// 当前缓存的密码是否与给定一致（用于避免重复调用 `/api/login`）。
     pub async fn password_matches(&self, password: &str) -> bool {
         self.creds.read().await.password == password
     }
 
-    /// 密码变更后更新凭据与 token。
     pub async fn replace_credentials(&self, password: String, token: String) {
         self.creds.write().await.password = password;
         *self.token.write().await = Some(token);
     }
 
-    /// 读取当前 token（不含日志输出）。
     async fn current_token(&self) -> Result<String, ApiError> {
         if let Some(t) = self.token.read().await.clone() {
             return Ok(t);
@@ -261,7 +248,6 @@ impl ApiClient {
         self.relogin(false).await
     }
 
-    /// 重新登录。`force` 为 false 时若已有 token 则直接返回。
     async fn relogin(&self, force: bool) -> Result<String, ApiError> {
         let _guard = self.login_lock.lock().await;
         if !force {
@@ -285,14 +271,9 @@ impl ApiClient {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<Value, ApiError> {
-        // cloud-mail 的登录态存在 KV 里（最多 11 个 token，且 KV 是最终一致）：
-        // 网页端登录 / 桥接重新登录都会让另一方的 token 瞬时失效。
-        // 遇到 401 时：先用原 token 短暂重试（等 KV 传播），仍失败则重新登录并重试，
-        // 共最多 3 轮重新登录。
         let mut relogins: u32 = 0;
         let mut same_token_retries: u32 = 0;
         let mut server_retries: u32 = 0;
-        // 发信接口不重试，避免响应丢失时重复投递（改由 SMTP 451 让客户端重试）
         let retry_server = path != "/api/email/send";
         loop {
             let token = self.current_token().await?;
@@ -333,12 +314,10 @@ impl ApiClient {
             let status = resp.status().as_u16() as i64;
             let text = resp.text().await.unwrap_or_default();
 
-            // HTTP 401 或业务 code=401 都认为是登录失效
             let parsed: Result<Envelope, _> = serde_json::from_str(&text);
             let env = match parsed {
                 Ok(e) => e,
                 Err(_) => {
-                    // 非 JSON 响应（Cloudflare 5xx / 1102 等）：退避重试（发信除外）
                     if retry_server && status >= 500 && server_retries < 5 {
                         server_retries += 1;
                         let delay = (300u64 * 2u64.pow(server_retries.min(4) as u32)).min(3000);
@@ -360,7 +339,6 @@ impl ApiClient {
             if env.code == 200 {
                 return Ok(env.data);
             }
-            // 云端临时故障（500 查询失败 / 502 / 503 / 504 / 1102 等）：退避重试（发信等 POST 不重试，避免重复投递）
             if retry_server && (env.code >= 500 || status >= 500) && server_retries < 5 {
                 server_retries += 1;
                 let delay = (300u64 * 2u64.pow(server_retries.min(4) as u32)).min(3000);
@@ -378,7 +356,6 @@ impl ApiClient {
             if !is_auth {
                 return Err(ApiError::new(env.code, env.message));
             }
-            // 先用原 token 等 KV 传播后重试（避免频繁重新登录互踢）
             if same_token_retries < 2 {
                 same_token_retries += 1;
                 tokio::time::sleep(Duration::from_millis(300 * same_token_retries as u64)).await;
@@ -414,7 +391,6 @@ impl ApiClient {
 
     // ---------- 业务接口 ----------
 
-    /// 分页拉取当前用户的全部邮箱账号。
     pub async fn accounts(&self) -> Result<Vec<Account>, ApiError> {
         let mut all: Vec<Account> = Vec::new();
         let mut cursor_id: u64 = 0;
@@ -441,50 +417,70 @@ impl ApiClient {
         Ok(all)
     }
 
-    /// 邮件列表（游标分页）。
     pub async fn email_list(&self, q: &EmailQuery) -> Result<EmailListData, ApiError> {
-        let mut params: Vec<(String, String)> = vec![
-            (
-                "accountId".into(),
-                q.account_id.unwrap_or(0).to_string(),
-            ),
-            (
-                "allReceive".into(),
-                if q.account_id.is_some() { "0".into() } else { "1".into() },
-            ),
-            ("type".into(), q.kind.to_string()),
-            ("size".into(), q.size.min(50).to_string()),
-            ("timeSort".into(), q.time_sort.to_string()),
-            ("full".into(), if q.full { "1".into() } else { "0".into() }),
-        ];
-        if q.email_id > 0 {
-            params.push(("emailId".into(), q.email_id.to_string()));
-        }
-        if let Some(t) = &q.text {
-            if !t.trim().is_empty() {
-                params.push(("text".into(), t.clone()));
+        let params: Vec<(String, String)>;
+
+        if q.folder.as_deref() == Some("trash") {
+            // 对齐 Web 端回收站请求：
+            // /api/email/list?folder=trash&emailId=0&size=50&searchType=subject&text=&startDate=&endDate=
+            params = vec![
+                ("folder".into(), "trash".into()),
+                ("emailId".into(), q.email_id.to_string()),
+                ("size".into(), q.size.min(50).to_string()),
+                (
+                    "searchType".into(),
+                    q.search_type
+                        .clone()
+                        .unwrap_or_else(|| "subject".to_string()),
+                ),
+                ("text".into(), q.text.clone().unwrap_or_default()),
+                ("startDate".into(), q.start_date.clone().unwrap_or_default()),
+                ("endDate".into(), q.end_date.clone().unwrap_or_default()),
+            ];
+        } else {
+            let mut p: Vec<(String, String)> = vec![
+                (
+                    "accountId".into(),
+                    q.account_id.unwrap_or(0).to_string(),
+                ),
+                (
+                    "allReceive".into(),
+                    if q.account_id.is_some() { "0".into() } else { "1".into() },
+                ),
+                ("type".into(), q.kind.to_string()),
+                ("size".into(), q.size.min(50).to_string()),
+                ("timeSort".into(), q.time_sort.to_string()),
+                ("full".into(), if q.full { "1".into() } else { "0".into() }),
+            ];
+            if q.email_id > 0 {
+                p.push(("emailId".into(), q.email_id.to_string()));
             }
+            if let Some(t) = &q.text {
+                if !t.trim().is_empty() {
+                    p.push(("text".into(), t.clone()));
+                }
+            }
+            if let Some(s) = &q.search_type {
+                p.push(("searchType".into(), s.clone()));
+            }
+            if let Some(s) = &q.start_date {
+                p.push(("startDate".into(), s.clone()));
+            }
+            if let Some(s) = &q.end_date {
+                p.push(("endDate".into(), s.clone()));
+            }
+            if let Some(d) = q.is_del {
+                p.push(("isDel".into(), d.to_string()));
+            }
+            params = p;
         }
-        if let Some(s) = &q.search_type {
-            params.push(("searchType".into(), s.clone()));
-        }
-        if let Some(s) = &q.start_date {
-            params.push(("startDate".into(), s.clone()));
-        }
-        if let Some(s) = &q.end_date {
-            params.push(("endDate".into(), s.clone()));
-        }
+
         let data = self.get("/api/email/list", &params).await?;
         let resp: EmailListData =
             serde_json::from_value(data).map_err(|e| ApiError::new(500, e.to_string()))?;
         Ok(resp)
     }
 
-    /// 增量拉取比 `email_id` 更大的新邮件（`GET /api/email/latest`）。
-    ///
-    /// 与 `/api/email/list` 相比，服务端**不做 `count(*)` 全表扫描**（只查增量，最多 50 条），
-    /// 因此适合轮询；但只支持收件（`type=0`），且返回的字段是完整字段（同 `full=1`）。
-    /// `account_id == None` 表示聚合全部邮箱（`allReceive=1`）。
     pub async fn email_latest(
         &self,
         account_id: Option<u64>,
@@ -504,7 +500,6 @@ impl ApiClient {
         Ok(list)
     }
 
-    /// 标记已读（cloud-mail 没有标记未读接口）。
     pub async fn mark_read(&self, ids: &[u64]) -> Result<(), ApiError> {
         if ids.is_empty() {
             return Ok(());
@@ -519,7 +514,7 @@ impl ApiClient {
         Ok(())
     }
 
-    /// 删除邮件（默认软删，系统开启同步删除时为永久删除）。
+    /// 删除邮件（普通文件夹：软删进回收站；回收站内：彻底删除）。
     pub async fn delete(&self, ids: &[u64]) -> Result<(), ApiError> {
         if ids.is_empty() {
             return Ok(());
@@ -539,7 +534,41 @@ impl ApiClient {
         Ok(())
     }
 
-    /// 星标 / 取消星标。
+    /// 回收站内彻底删除。
+    pub async fn permanent_delete(&self, ids: &[u64]) -> Result<(), ApiError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let joined = ids
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.request(
+            Method::DELETE,
+            "/api/email/delete",
+            &[("emailIds".to_string(), joined)],
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 从回收站恢复邮件。
+    pub async fn restore(&self, ids: &[u64]) -> Result<(), ApiError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.request(
+            Method::PUT,
+            "/api/email/restore",
+            &[],
+            Some(&json!({ "emailIds": ids })),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn star_add(&self, email_id: u64) -> Result<(), ApiError> {
         self.request(
             Method::POST,
@@ -562,13 +591,11 @@ impl ApiClient {
         Ok(())
     }
 
-    /// 发信。返回 API 返回的发件记录列表（失败时返回错误信息）。
     pub async fn send(&self, payload: &SendPayload) -> Result<Vec<EmailItem>, ApiError> {
         let body = serde_json::to_value(payload).map_err(|e| ApiError::new(500, e.to_string()))?;
         let data = self
             .request(Method::POST, "/api/email/send", &[], Some(&body))
             .await?;
-        // 正常情况下 data 是数组；分开发送时是 { emails: [...] }
         let list = match data {
             Value::Array(_) => data,
             Value::Object(ref m) => m.get("emails").cloned().unwrap_or(Value::Array(vec![])),
@@ -577,12 +604,10 @@ impl ApiClient {
         serde_json::from_value(list).map_err(|e| ApiError::new(500, e.to_string()))
     }
 
-    /// 公开站点配置，主要取 `r2Domain` 用于拼附件下载地址。
     pub async fn website_config(&self) -> Result<Value, ApiError> {
         self.get("/api/setting/websiteConfig", &[]).await
     }
 
-    /// 下载附件（`/attachments/...` 或 CDN 地址，无鉴权）。
     pub async fn download(&self, url: &str) -> Result<(Vec<u8>, Option<String>), ApiError> {
         let resp = self
             .http
@@ -620,15 +645,12 @@ mod tests {
 
     #[test]
     fn error_transient_and_compact() {
-        // D1 查询失败（code=500）与 Cloudflare 5xx 都算临时故障，应重试
         assert!(ApiError::new(500, "Failed query").transient());
         assert!(ApiError::new(503, "").transient());
         assert!(ApiError::new(0, "network").transient());
-        // 业务拒绝不重试
         assert!(!ApiError::new(400, "bad").transient());
         assert!(!ApiError::new(401, "unauth").transient());
 
-        // 超长 SQL 错误消息应被压缩并截断，保持日志可读
         let long = format!("Failed query: {}\nparams: 1,2,3", "a\n  b ".repeat(500));
         let e = ApiError::new(500, long);
         assert!(e.message.chars().count() <= 301);
