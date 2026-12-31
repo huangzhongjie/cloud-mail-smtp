@@ -100,12 +100,19 @@ pub struct EmailItem {
     pub unread: i32,
     #[serde(default, deserialize_with = "null_as_default")]
     pub is_del: i32,
+    /// 0 表示默认收件箱/发件箱，>0 表示自定义文件夹 ID。
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub folder_id: u64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub is_star: i32,
     #[serde(default, deserialize_with = "null_as_default")]
     pub create_time: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub att_list: Vec<AttRow>,
+    /// 新版 cloud-mail 列表返回的摘要字段。
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub summary: String,
+    /// 旧版摘要字段，保留兼容。
     #[serde(default, deserialize_with = "null_as_default")]
     pub list_text: String,
     /// 是否为列表摘要（`full=0`）数据：渲染前需按 emailId 补齐完整记录；不参与反序列化
@@ -143,7 +150,17 @@ pub struct Account {
     pub is_del: i32,
 }
 
-/// `GET /api/email/list` 的返回体。
+/// `GET /api/folder/list` 返回的自定义文件夹（属于用户，可跨邮箱收纳收发件）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomFolder {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub folder_id: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub name: String,
+}
+
+/// `GET /api/email/list` 的返回体。后续游标页只返回 `list`，`total` 为 0。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmailListData {
@@ -234,10 +251,7 @@ impl EmailItem {
 
     /// 普通附件（type=0）。
     pub fn regular_attachments(&self) -> Vec<&AttRow> {
-        self.att_list
-            .iter()
-            .filter(|a| a.att_type == 0)
-            .collect()
+        self.att_list.iter().filter(|a| a.att_type == 0).collect()
     }
 
     /// 估算邮件大小（用于 SEARCH LARGER/SMALLER，未渲染前的近似值）。
@@ -298,6 +312,7 @@ mod tests {
             "type": 0,
             "unread": 0,
             "isDel": 0,
+            "folderId": 7,
             "isStar": 1,
             "createTime": "2026-12-24 01:02:03",
             "content": "<div>Hi</div>",
@@ -309,22 +324,31 @@ mod tests {
         let item: EmailItem = serde_json::from_value(v).unwrap();
         assert_eq!(item.email_id, 12);
         assert_eq!(item.kind, 0);
+        assert_eq!(item.folder_id, 7);
         assert_eq!(item.att_list.len(), 1);
         assert_eq!(item.att_list[0].key, "attachments/a.txt");
         assert_eq!(item.regular_attachments().len(), 1);
         assert!(item.cc_addrs().is_empty());
         assert_eq!(item.to_addrs()[0].address, "admin@example.com");
-        assert_eq!(item.date().unwrap().to_rfc3339(), "2026-12-24T01:02:03+00:00");
+        assert_eq!(
+            item.date().unwrap().to_rfc3339(),
+            "2026-12-24T01:02:03+00:00"
+        );
     }
 
     #[test]
     fn parse_sent_recipients() {
         let mut item = EmailItem::default();
         item.kind = 1;
-        item.recipient = Some(json!(r#"[{"address":"a@b.com","name":""},{"address":"c@d.com","name":"C"}]"#));
+        item.recipient = Some(json!(
+            r#"[{"address":"a@b.com","name":""},{"address":"c@d.com","name":"C"}]"#
+        ));
         item.cc = Some(json!(r#"[{"address":"cc@d.com","name":""}]"#));
         assert_eq!(item.to_addrs().len(), 2);
         assert_eq!(item.cc_addrs()[0].address, "cc@d.com");
-        assert_eq!(item.message_id_header("example.com"), "<cloudmail.0@example.com>");
+        assert_eq!(
+            item.message_id_header("example.com"),
+            "<cloudmail.0@example.com>"
+        );
     }
 }

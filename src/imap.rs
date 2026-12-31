@@ -13,7 +13,7 @@ use crate::mime;
 use crate::model::EmailItem;
 use crate::net::{null_conn, AsyncStream, Conn};
 use crate::registry::Registry;
-use crate::store::{Folder, LoginMode, Store};
+use crate::store::{Folder, LoginMode, MailboxKind, Store};
 use crate::util::*;
 
 pub async fn serve(
@@ -165,8 +165,18 @@ fn sanitize_text(s: &str) -> String {
         .collect()
 }
 
-fn is_trash_folder_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("Trash") || name == "回收站"
+fn valid_custom_folder_name(name: &str) -> Result<String, &'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Folder name cannot be empty");
+    }
+    if name.chars().count() > 50 {
+        return Err("Folder name must not exceed 50 characters");
+    }
+    if name.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err("Folder name contains invalid control characters");
+    }
+    Ok(name.to_string())
 }
 
 struct Session {
@@ -201,7 +211,15 @@ impl Session {
     }
 
     fn capabilities(&self) -> String {
-        let mut v = vec!["IMAP4rev1", "AUTH=PLAIN", "IDLE", "NAMESPACE", "ID"];
+        let mut v = vec![
+            "IMAP4rev1",
+            "AUTH=PLAIN",
+            "IDLE",
+            "NAMESPACE",
+            "ID",
+            "MOVE",
+            "SPECIAL-USE",
+        ];
         if self.tls.is_some() && !self.tls_active {
             v.push("STARTTLS");
         }
@@ -209,7 +227,9 @@ impl Session {
     }
 
     fn st(&self) -> &Arc<Store> {
-        self.store.as_ref().expect("authenticated session has store")
+        self.store
+            .as_ref()
+            .expect("authenticated session has store")
     }
 
     async fn do_login(&mut self, user: &str, pass: &str) -> Result<(), String> {
@@ -369,10 +389,7 @@ impl Session {
                 self.ok(tag, "ENABLE completed").await?;
             }
             "LOGIN" => {
-                let user = args
-                    .first()
-                    .and_then(|t| t.string())
-                    .unwrap_or_default();
+                let user = args.first().and_then(|t| t.string()).unwrap_or_default();
                 let pass = args.get(1).and_then(|t| t.string()).unwrap_or_default();
                 if self.authed {
                     self.ok(tag, "LOGIN completed").await?;
@@ -387,8 +404,11 @@ impl Session {
                             .await?;
                         }
                         Err(msg) => {
-                            self.no(tag, &format!("[AUTHENTICATIONFAILED] {}", sanitize_text(&msg)))
-                                .await?;
+                            self.no(
+                                tag,
+                                &format!("[AUTHENTICATIONFAILED] {}", sanitize_text(&msg)),
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -418,16 +438,14 @@ impl Session {
             "STATUS" => self.cmd_status(tag, args).await?,
             "LIST" | "LSUB" => self.cmd_list(tag, args, cmd == "LSUB").await?,
             "SUBSCRIBE" | "UNSUBSCRIBE" => self.ok(tag, &format!("{} completed", cmd)).await?,
-            "CREATE" | "DELETE" | "RENAME" | "APPEND" => {
-                self.no(
-                    tag,
-                    &format!("{} not supported (cloud-mail has no custom folders)", cmd),
-                )
-                .await?
+            "CREATE" => self.cmd_create(tag, args).await?,
+            "DELETE" => self.cmd_delete_mailbox(tag, args).await?,
+            "RENAME" => self.cmd_rename(tag, args).await?,
+            "APPEND" => {
+                self.no(tag, "[UNSUPPORTED] APPEND is not supported by cloud-mail")
+                    .await?
             }
-            "COPY" | "MOVE" => {
-                self.cmd_copy_move(tag, false, args, cmd == "MOVE").await?
-            }
+            "COPY" | "MOVE" => self.cmd_copy_move(tag, false, args, cmd == "MOVE").await?,
             "CLOSE" => self.cmd_close(tag).await?,
             "EXPUNGE" => self.cmd_expunge(tag, false, None).await?,
             "FETCH" => self.cmd_fetch(tag, false, args).await?,
@@ -448,9 +466,7 @@ impl Session {
                         let set = rest.first().and_then(|t| t.string());
                         self.cmd_expunge(tag, true, set.as_deref()).await?
                     }
-                    "COPY" | "MOVE" => {
-                        self.cmd_copy_move(tag, true, rest, sub == "MOVE").await?
-                    }
+                    "COPY" | "MOVE" => self.cmd_copy_move(tag, true, rest, sub == "MOVE").await?,
                     _ => self.bad(tag, "Unknown UID subcommand").await?,
                 }
             }
@@ -519,14 +535,14 @@ impl Session {
                     .await
                 }
                 Err(msg) => {
-                    self.no(tag, &format!("[AUTHENTICATIONFAILED] {}", sanitize_text(&msg)))
-                        .await
+                    self.no(
+                        tag,
+                        &format!("[AUTHENTICATIONFAILED] {}", sanitize_text(&msg)),
+                    )
+                    .await
                 }
             },
-            None => {
-                self.no(tag, "Unsupported authentication mechanism")
-                    .await
-            }
+            None => self.no(tag, "Unsupported authentication mechanism").await,
         }
     }
 
@@ -567,11 +583,15 @@ impl Session {
     }
 
     async fn cmd_select(&mut self, tag: &str, readonly: bool, args: &[Tok]) -> io::Result<()> {
-        let name = match args.first().and_then(|t| t.string()) {
+        let raw_name = match args.first().and_then(|t| t.string()) {
             Some(n) => n,
             None => return self.bad(tag, "Missing mailbox name").await,
         };
+        let name = decode_imap_mailbox(&raw_name);
         let store = self.st().clone();
+        if let Err(e) = store.refresh_custom_folders().await {
+            debug!("SELECT 前刷新自定义文件夹失败: {}", e);
+        }
         let folder = match store.find_folder(&self.mode, &name) {
             Some(f) => f,
             None => return self.no(tag, "Mailbox does not exist").await,
@@ -609,8 +629,12 @@ impl Session {
     }
 
     async fn cmd_status(&mut self, tag: &str, args: &[Tok]) -> io::Result<()> {
-        let name = args.first().and_then(|t| t.string()).unwrap_or_default();
+        let raw_name = args.first().and_then(|t| t.string()).unwrap_or_default();
+        let name = decode_imap_mailbox(&raw_name);
         let store = self.st().clone();
+        if let Err(e) = store.refresh_custom_folders().await {
+            debug!("STATUS 前刷新自定义文件夹失败: {}", e);
+        }
         let folder = match store.find_folder(&self.mode, &name) {
             Some(f) => f,
             None => return self.no(tag, "Mailbox does not exist").await,
@@ -629,27 +653,25 @@ impl Session {
             None => Vec::new(),
         };
         store.sync_on_demand(folder.key).await;
-        let (messages, unseen, uidnext, uidvalidity, sizes) =
-            match store.ensure_snapshot(folder.key).await {
-                Ok(s) => (
-                    s.items.len(),
-                    s.items.iter().filter(|i| !store.is_seen(i)).count(),
-                    s.items.last().map(|i| i.email_id + 1).unwrap_or(1),
-                    s.uid_validity,
-                    s.items.iter().map(|i| i.approx_size()).sum::<u64>(),
-                ),
-                Err(e) => {
-                    warn!("STATUS {} 快照失败（{}），改轻量探测总数", folder.name, e);
-                    match store.probe_total(folder.key).await {
-                        Ok(total) => (total as usize, 0, 1, 1, 0),
-                        Err(e2) => {
-                            return self
-                                .no(tag, &format!("Cannot open mailbox: {}", e2))
-                                .await
-                        }
-                    }
+        let (messages, unseen, uidnext, uidvalidity, sizes) = match store
+            .ensure_snapshot(folder.key)
+            .await
+        {
+            Ok(s) => (
+                s.items.len(),
+                s.items.iter().filter(|i| !store.is_seen(i)).count(),
+                s.items.last().map(|i| i.email_id + 1).unwrap_or(1),
+                s.uid_validity,
+                s.items.iter().map(|i| i.approx_size()).sum::<u64>(),
+            ),
+            Err(e) => {
+                warn!("STATUS {} 快照失败（{}），改轻量探测总数", folder.name, e);
+                match store.probe_total(folder.key).await {
+                    Ok(total) => (total as usize, 0, 1, 1, 0),
+                    Err(e2) => return self.no(tag, &format!("Cannot open mailbox: {}", e2)).await,
                 }
-            };
+            }
+        };
         let mut parts = Vec::new();
         for w in &want {
             match w.as_str() {
@@ -662,21 +684,38 @@ impl Session {
                 _ => {}
             }
         }
-        let echo = if name.is_empty() { folder.name.clone() } else { name };
-        self.send(&format!(
-            "* STATUS {} ({})\r\n",
-            imap_quoted(&echo),
-            parts.join(" ")
-        ))
-        .await?;
+        let echo = if raw_name.is_empty() {
+            imap_quoted(&encode_imap_mailbox(&folder.name))
+        } else {
+            imap_quoted(&raw_name)
+        };
+        self.send(&format!("* STATUS {} ({})\r\n", echo, parts.join(" ")))
+            .await?;
         self.ok(tag, "STATUS completed").await
     }
 
     async fn cmd_list(&mut self, tag: &str, args: &[Tok], lsub: bool) -> io::Result<()> {
-        let pattern = args
-            .get(1)
+        // 支持 RFC 6154：LIST (SPECIAL-USE) "" "*"（以及普通 LIST "" "*"）。
+        let options = match args.first() {
+            Some(Tok::List(items)) => Some(
+                items
+                    .iter()
+                    .filter_map(|t| t.atom())
+                    .map(|s| s.to_ascii_uppercase())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        };
+        let special_only = options
+            .as_ref()
+            .map(|opts| opts.iter().any(|o| o == "SPECIAL-USE"))
+            .unwrap_or(false);
+        let pattern_idx = if options.is_some() { 2 } else { 1 };
+        let pattern_raw = args
+            .get(pattern_idx)
             .and_then(|t| t.string())
             .unwrap_or_else(|| "*".to_string());
+        let pattern = decode_imap_mailbox(&pattern_raw);
         let verb = if lsub { "LSUB" } else { "LIST" };
         if pattern.is_empty() {
             self.send(&format!("* {} (\\Noselect) \"/\" \"\"\r\n", verb))
@@ -684,35 +723,72 @@ impl Session {
             return self.ok(tag, &format!("{} completed", verb)).await;
         }
         let store = self.st().clone();
+        if let Err(e) = store.refresh_custom_folders().await {
+            debug!("LIST 前刷新自定义文件夹失败: {}", e);
+        }
         let folders = store.folders(&self.mode);
-        let upper = pattern.to_ascii_uppercase();
+        let mut names: Vec<(String, Option<Folder>)> = folders
+            .iter()
+            .cloned()
+            .map(|f| (f.name.clone(), Some(f)))
+            .collect();
         for f in &folders {
-            let name = &f.name;
-            if imap_wildcard_match(&pattern, name, '/') || imap_wildcard_match(&upper, name, '/') {
-                let prefix = format!("{}/", name);
-                let has_children = folders
-                    .iter()
-                    .any(|c| c.name.len() > prefix.len() && c.name.starts_with(&prefix));
-                let mut attrs = Vec::new();
-                attrs.push(if has_children {
-                    "\\HasChildren"
-                } else {
-                    "\\HasNoChildren"
-                });
-                if is_trash_folder_name(name) {
-                    attrs.push("\\Trash");
+            for (idx, ch) in f.name.char_indices() {
+                if ch == '/' && idx > 0 {
+                    let parent = &f.name[..idx];
+                    if !names.iter().any(|(n, _)| n.eq_ignore_ascii_case(parent)) {
+                        names.push((parent.to_string(), None));
+                    }
                 }
-                if name.eq_ignore_ascii_case("Sent") || name.starts_with("Sent:") {
+            }
+        }
+        names.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        let upper = pattern.to_ascii_uppercase();
+        for (name, folder) in &names {
+            if !imap_wildcard_match(&pattern, name, '/')
+                && !imap_wildcard_match(&upper, &name.to_ascii_uppercase(), '/')
+            {
+                continue;
+            }
+            let prefix = format!("{}/", name);
+            let has_children = names
+                .iter()
+                .any(|(c, _)| c.len() > name.len() && c.starts_with(&prefix));
+            let mut attrs = Vec::new();
+            if folder.is_none() {
+                attrs.push("\\Noselect");
+            }
+            attrs.push(if has_children {
+                "\\HasChildren"
+            } else {
+                "\\HasNoChildren"
+            });
+            if let Some(f) = folder {
+                if f.key.trash {
+                    attrs.push("\\Trash");
+                } else if f.key.folder_id.is_none() && f.key.kind == MailboxKind::Sent {
                     attrs.push("\\Sent");
                 }
-                self.send(&format!(
-                    "* {} ({}) \"/\" {}\r\n",
-                    verb,
-                    attrs.join(" "),
-                    imap_quoted(name)
-                ))
-                .await?;
             }
+            if special_only {
+                let special = folder
+                    .as_ref()
+                    .map(|f| {
+                        f.key.trash
+                            || (f.key.folder_id.is_none() && f.key.kind == MailboxKind::Sent)
+                    })
+                    .unwrap_or(false);
+                if !special {
+                    continue;
+                }
+            }
+            self.send(&format!(
+                "* {} ({}) \"/\" {}\r\n",
+                verb,
+                attrs.join(" "),
+                imap_quoted(&encode_imap_mailbox(name))
+            ))
+            .await?;
         }
         self.ok(tag, &format!("{} completed", verb)).await
     }
@@ -1142,7 +1218,11 @@ impl Session {
                 uid_max,
             };
             if keys.iter().all(|k| eval_search(k, &ctx)) {
-                hits.push(if uid_mode { item.email_id } else { (idx + 1) as u64 });
+                hits.push(if uid_mode {
+                    item.email_id
+                } else {
+                    (idx + 1) as u64
+                });
             }
         }
 
@@ -1205,11 +1285,7 @@ impl Session {
             return self.ok(tag, "EXPUNGE completed").await;
         }
 
-        let in_trash = self
-            .selected
-            .as_ref()
-            .map(|f| is_trash_folder_name(&f.name))
-            .unwrap_or(false);
+        let in_trash = self.selected.as_ref().map(|f| f.key.trash).unwrap_or(false);
 
         let result = if in_trash {
             store.api.permanent_delete(&ids).await
@@ -1220,7 +1296,7 @@ impl Session {
         if let Err(e) = result {
             return self.no(tag, &format!("Delete failed: {}", e)).await;
         }
-        store.remove_items(&ids);
+        store.after_folder_change(key, &ids).await;
 
         let set: HashSet<u64> = ids.into_iter().collect();
         let mut i = 0;
@@ -1252,11 +1328,7 @@ impl Session {
                     .map(|i| i.email_id)
                     .collect();
                 if !ids.is_empty() {
-                    let in_trash = self
-                        .selected
-                        .as_ref()
-                        .map(|f| is_trash_folder_name(&f.name))
-                        .unwrap_or(false);
+                    let in_trash = self.selected.as_ref().map(|f| f.key.trash).unwrap_or(false);
                     let res = if in_trash {
                         store.api.permanent_delete(&ids).await
                     } else {
@@ -1265,7 +1337,7 @@ impl Session {
                     if let Err(e) = res {
                         warn!("CLOSE 删除失败: {}", e);
                     } else {
-                        store.remove_items(&ids);
+                        store.after_folder_change(key, &ids).await;
                     }
                 }
             }
@@ -1275,6 +1347,122 @@ impl Session {
         self.known.clear();
         self.known_flags.clear();
         self.ok(tag, "CLOSE completed").await
+    }
+
+    async fn cmd_create(&mut self, tag: &str, args: &[Tok]) -> io::Result<()> {
+        let raw = args.first().and_then(|t| t.string()).unwrap_or_default();
+        let decoded = decode_imap_mailbox(&raw);
+        let name = match valid_custom_folder_name(&decoded) {
+            Ok(n) => n,
+            Err(msg) => return self.no(tag, msg).await,
+        };
+        let store = self.st().clone();
+        match store.api.folder_add(&name).await {
+            Ok(_) => {
+                if let Err(e) = store.refresh_custom_folders().await {
+                    warn!("新建文件夹成功但刷新列表失败: {}", e);
+                }
+                store.signal();
+                self.ok(tag, "CREATE completed").await
+            }
+            Err(e) => {
+                self.no(
+                    tag,
+                    &format!("Create failed: {}", sanitize_text(&e.to_string())),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn cmd_delete_mailbox(&mut self, tag: &str, args: &[Tok]) -> io::Result<()> {
+        let raw = args.first().and_then(|t| t.string()).unwrap_or_default();
+        let name = decode_imap_mailbox(&raw);
+        let store = self.st().clone();
+        let _ = store.refresh_custom_folders().await;
+        let folder = match store.find_folder(&self.mode, &name) {
+            Some(f) => f,
+            None => return self.no(tag, "Mailbox does not exist").await,
+        };
+        let folder_id = match folder.key.folder_id {
+            Some(id) if !folder.key.trash => id,
+            _ => return self.no(tag, "Built-in mailbox cannot be deleted").await,
+        };
+        if self.selected.as_ref().and_then(|f| f.key.folder_id) == Some(folder_id) {
+            return self
+                .no(tag, "Selected mailbox must be closed before DELETE")
+                .await;
+        }
+        match store.api.folder_delete(folder_id).await {
+            Ok(()) => {
+                let _ = store.refresh_custom_folders().await;
+                store.clear_snapshots();
+                // 若当前打开了别的邮箱，邮件可能刚因删除文件夹回到默认邮箱，立即重同步视图。
+                if let Some(key) = self.selected.as_ref().map(|f| f.key) {
+                    let _ = store.ensure_snapshot(key).await;
+                    self.sync_view().await?;
+                }
+                store.signal();
+                self.ok(tag, "DELETE completed").await
+            }
+            Err(e) => {
+                self.no(
+                    tag,
+                    &format!("Delete failed: {}", sanitize_text(&e.to_string())),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn cmd_rename(&mut self, tag: &str, args: &[Tok]) -> io::Result<()> {
+        let old_raw = args.first().and_then(|t| t.string()).unwrap_or_default();
+        let new_raw = args.get(1).and_then(|t| t.string()).unwrap_or_default();
+        let old_name = decode_imap_mailbox(&old_raw);
+        let new_decoded = decode_imap_mailbox(&new_raw);
+        let new_name = match valid_custom_folder_name(&new_decoded) {
+            Ok(n) => n,
+            Err(msg) => return self.no(tag, msg).await,
+        };
+        let store = self.st().clone();
+        let _ = store.refresh_custom_folders().await;
+        let folder = match store.find_folder(&self.mode, &old_name) {
+            Some(f) => f,
+            None => return self.no(tag, "Source mailbox does not exist").await,
+        };
+        let folder_id = match folder.key.folder_id {
+            Some(id) if !folder.key.trash => id,
+            _ => return self.no(tag, "Built-in mailbox cannot be renamed").await,
+        };
+        if store
+            .custom_folders()
+            .iter()
+            .any(|cf| cf.folder_id != folder_id && cf.name.eq_ignore_ascii_case(&new_name))
+        {
+            return self.no(tag, "Folder name already exists").await;
+        }
+        match store.api.folder_update(folder_id, &new_name).await {
+            Ok(()) => {
+                if let Err(e) = store.refresh_custom_folders().await {
+                    warn!("重命名成功但刷新文件夹列表失败: {}", e);
+                }
+                if self.selected.as_ref().and_then(|f| f.key.folder_id) == Some(folder_id) {
+                    self.selected = store
+                        .folders(&self.mode)
+                        .into_iter()
+                        .find(|f| f.key.folder_id == Some(folder_id));
+                }
+                store.signal();
+                self.ok(tag, "RENAME completed").await
+            }
+            Err(e) => {
+                self.no(
+                    tag,
+                    &format!("Rename failed: {}", sanitize_text(&e.to_string())),
+                )
+                .await
+            }
+        }
     }
 
     async fn cmd_copy_move(
@@ -1288,9 +1476,26 @@ impl Session {
             Some(s) => s,
             None => return self.bad(tag, "Missing sequence set").await,
         };
-        let dest = match args.get(1).and_then(|t| t.string()) {
+        let dest_raw = match args.get(1).and_then(|t| t.string()) {
             Some(s) => s,
             None => return self.bad(tag, "Missing destination mailbox").await,
+        };
+        let source = match self.selected.clone() {
+            Some(f) => f,
+            None => return self.bad(tag, "No mailbox selected").await,
+        };
+        if is_move && self.read_only {
+            return self.no(tag, "Mailbox opened read-only").await;
+        }
+
+        let store = self.st().clone();
+        if let Err(e) = store.refresh_custom_folders().await {
+            debug!("MOVE 前刷新自定义文件夹失败: {}", e);
+        }
+        let dest_name = decode_imap_mailbox(&dest_raw);
+        let dest = match store.find_folder(&self.mode, &dest_name) {
+            Some(f) => f,
+            None => return self.no(tag, "Destination mailbox does not exist").await,
         };
 
         let entries = match self.resolve_set(&set, uid_mode) {
@@ -1298,68 +1503,73 @@ impl Session {
             None => return self.bad(tag, "Invalid sequence set").await,
         };
         let ids: Vec<u64> = entries.iter().map(|(_, uid)| *uid).collect();
-        if ids.is_empty() {
+
+        // cloud-mail 没有复制接口；绝不能像旧逻辑那样在 COPY 时修改或删除源邮件。
+        if !is_move {
             return self
-                .ok(
+                .no(
                     tag,
-                    if uid_mode {
-                        "UID COPY/MOVE completed"
-                    } else {
-                        "COPY/MOVE completed"
-                    },
+                    "[UNSUPPORTED] COPY is not supported by cloud-mail; use MOVE",
                 )
                 .await;
         }
-
-        let selected_is_trash = self
-            .selected
-            .as_ref()
-            .map(|f| is_trash_folder_name(&f.name))
-            .unwrap_or(false);
-        let dest_is_trash = is_trash_folder_name(&dest);
-        let dest_is_inbox = dest.eq_ignore_ascii_case("INBOX");
-
-        let store = self.st().clone();
-
-        if selected_is_trash && dest_is_inbox {
-            if let Err(e) = store.api.restore(&ids).await {
-                return self.no(tag, &format!("Restore failed: {}", e)).await;
-            }
-        } else if !selected_is_trash && dest_is_trash {
-            if let Err(e) = store.api.delete(&ids).await {
-                return self.no(tag, &format!("Move to trash failed: {}", e)).await;
-            }
-        } else {
-            return self
-                .no(tag, "COPY/MOVE only supports Trash <-> INBOX")
-                .await;
+        if ids.is_empty() || source.key == dest.key {
+            return self.ok(tag, "MOVE completed").await;
         }
 
-        if is_move && selected_is_trash != dest_is_trash {
-            let set: HashSet<u64> = ids.into_iter().collect();
-            let mut i = 0;
-            while i < self.known.len() {
-                let uid = self.known[i];
-                if set.contains(&uid) {
-                    self.send(&format!("* {} EXPUNGE\r\n", i + 1)).await?;
-                    self.known.remove(i);
-                    self.known_flags.remove(&uid);
+        // 返回 (离开源文件夹的 UID, 是否全部到达目的地)。发件/收件类型与账号由上游保留。
+        let outcome: Result<(Vec<u64>, bool), crate::api::ApiError> = async {
+            if dest.key.trash {
+                store.api.delete(&ids).await?;
+                Ok((ids.clone(), true))
+            } else if source.key.trash {
+                // 恢复回到原 isDel=0 位置，再按目标规范化一次（避免原自定义文件夹拦截恢复目标）。
+                store.api.restore(&ids).await?;
+                let target_folder_id = dest.key.folder_id.unwrap_or(0);
+                let moved = store.api.move_emails(&ids, target_folder_id).await?;
+                let all_ok = moved.len() == ids.len();
+                Ok((ids.clone(), all_ok))
+            } else if let Some(fid) = dest.key.folder_id {
+                let moved = store.api.move_emails(&ids, fid).await?;
+                let all_ok = moved.len() == ids.len();
+                Ok((moved, all_ok))
+            } else {
+                if source.key.folder_id.is_none() {
+                    return Err(crate::api::ApiError::new(
+                        400,
+                        "Default mailbox to default mailbox MOVE is unsupported (message type/account is immutable)",
+                    ));
+                }
+                let moved = store.api.move_emails(&ids, 0).await?;
+                let all_ok = moved.len() == ids.len();
+                Ok((moved, all_ok))
+            }
+        }
+        .await;
+
+        match outcome {
+            Ok((removed_from_source, all_ok)) => {
+                store
+                    .after_folder_change(source.key, &removed_from_source)
+                    .await;
+                self.sync_view().await?;
+                if all_ok {
+                    self.ok(tag, "MOVE completed").await
                 } else {
-                    i += 1;
+                    self.no(tag, "Only some messages could be moved").await
                 }
             }
-            store.remove_items(&set.into_iter().collect::<Vec<_>>());
+            Err(e) => {
+                // 恢复成功后第二次移动若失败，源文件夹快照也可能变化，强制从服务端对齐。
+                let _ = store.refresh_mailbox(source.key, true).await;
+                self.sync_view().await?;
+                self.no(
+                    tag,
+                    &format!("Move failed: {}", sanitize_text(&e.to_string())),
+                )
+                .await
+            }
         }
-
-        self.ok(
-            tag,
-            if uid_mode {
-                "UID COPY/MOVE completed"
-            } else {
-                "COPY/MOVE completed"
-            },
-        )
-        .await
     }
 
     async fn cmd_idle(&mut self, tag: &str) -> io::Result<bool> {
@@ -1430,7 +1640,10 @@ impl PartSub {
     fn header_only(&self) -> bool {
         matches!(
             self,
-            PartSub::Mime | PartSub::Header | PartSub::HeaderFields(_) | PartSub::HeaderFieldsNot(_)
+            PartSub::Mime
+                | PartSub::Header
+                | PartSub::HeaderFields(_)
+                | PartSub::HeaderFieldsNot(_)
         )
     }
 }
@@ -1659,9 +1872,7 @@ fn section_data<'a>(rendered: &'a mime::Rendered, section: &Section) -> Cow<'a, 
                 PartSub::Data | PartSub::Text => Cow::Borrowed(body),
                 PartSub::Mime | PartSub::Header => Cow::Borrowed(hdr),
                 PartSub::HeaderFields(n) => Cow::Owned(mime::filter_headers(hdr, n, false)),
-                PartSub::HeaderFieldsNot(n) => {
-                    Cow::Owned(mime::filter_headers(hdr, n, true))
-                }
+                PartSub::HeaderFieldsNot(n) => Cow::Owned(mime::filter_headers(hdr, n, true)),
             },
         },
         Section::Other => Cow::Owned(Vec::new()),
@@ -1858,7 +2069,11 @@ fn eval_search(k: &SearchKey, c: &SearchCtx) -> bool {
             .date()
             .map(|dt| dt.date_naive() < *d)
             .unwrap_or(false),
-        SearchKey::On(d) => c.item.date().map(|dt| dt.date_naive() == *d).unwrap_or(false),
+        SearchKey::On(d) => c
+            .item
+            .date()
+            .map(|dt| dt.date_naive() == *d)
+            .unwrap_or(false),
         SearchKey::Since(d) => c
             .item
             .date()
@@ -1909,7 +2124,8 @@ mod tests {
 
     #[test]
     fn tokenize_fetch_items_with_brackets() {
-        let t = tokenize(b"a2 FETCH 1:* (FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.1000>)").unwrap();
+        let t = tokenize(b"a2 FETCH 1:* (FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.1000>)")
+            .unwrap();
         let list = match &t[3] {
             Tok::List(l) => l,
             _ => panic!("expected list"),
@@ -1989,7 +2205,10 @@ mod tests {
     #[test]
     fn search_parse_simple() {
         let toks = tokenize(b"UNSEEN FROM \"a@b.com\" NOT DELETED").unwrap();
-        let mut p = SearchParser { toks: &toks, pos: 0 };
+        let mut p = SearchParser {
+            toks: &toks,
+            pos: 0,
+        };
         let mut keys = Vec::new();
         while p.pos < p.toks.len() {
             keys.push(p.parse_key().unwrap());
