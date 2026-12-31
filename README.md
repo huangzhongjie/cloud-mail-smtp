@@ -300,16 +300,6 @@ python3 dev/e2e_test.py 1143 1250
 
 ---
 
-## 作者
-
-lhl77
-- Blog: [https://blog.lhl.one](https://blog.lhl.one)
-- GitHub: [@lhl77](https://github.com/lhl77)
-- 项目地址: [lhl77/cloud-mail-smtp](https://github.com/lhl77/cloud-mail-smtp)
-
-您也可以在[贡献者名单](https://github.com/lhl77/cloud-mail-smtp/graphs/contributors)中参看所有参与该项目的开发者。
-
-
 <!-- links -->
 
 [contributors-shield]: https://img.shields.io/github/contributors/lhl77/cloud-mail-smtp.svg?style=flat-square
