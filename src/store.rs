@@ -477,6 +477,80 @@ impl Store {
         Ok(true)
     }
 
+    /// 拉取用户当前完整的星标邮件集合（/api/star/list 分页），同步到所有已缓存的普通/自定义/星标快照。
+    /// 用于捕获网页端或其他客户端的加星、取消星标（/email/latest 不返回 isStar）。
+    pub async fn sync_star_flags(self: &Arc<Self>) -> Result<bool, ApiError> {
+        let _guard = self.refresh_lock.lock().await;
+        let mut star_items: Vec<EmailItem> = Vec::new();
+        let mut cursor: u64 = 0;
+        for _page in 0..200 {
+            let q = self.query(FolderKey::starred(), cursor, 50, 0);
+            let resp = self.api.email_list(&q).await?;
+            if resp.list.is_empty() {
+                break;
+            }
+            let n = resp.list.len();
+            let last_id = resp.list.last().map(|i| i.email_id).unwrap_or(cursor);
+            for mut it in resp.list {
+                it.partial = true;
+                it.is_star = 1;
+                star_items.push(it);
+            }
+            if n < 50 || (cursor != 0 && last_id == cursor) {
+                break;
+            }
+            cursor = last_id;
+        }
+        star_items.sort_by_key(|i| i.email_id);
+        star_items.dedup_by_key(|i| i.email_id);
+        let star_set: HashSet<u64> = star_items.iter().map(|i| i.email_id).collect();
+
+        let keys: Vec<FolderKey> = self.snapshots.read().unwrap().keys().copied().collect();
+        let mut any_changed = false;
+        for key in keys {
+            let prev = match self.snapshot(key) {
+                Some(p) => p,
+                None => continue,
+            };
+            if key.starred {
+                let total = star_items.len() as u64;
+                let new_snap = self.build_snapshot(key, star_items.clone(), total);
+                if snapshot_changed(&prev, &new_snap) {
+                    self.snapshots.write().unwrap().insert(key, new_snap);
+                    any_changed = true;
+                }
+                continue;
+            }
+            if key.trash {
+                // 回收站列表自带 isStar，不由“仅正常邮件”的星标列表覆盖。
+                continue;
+            }
+            let mut changed = false;
+            let mut items = prev.items.clone();
+            for it in items.iter_mut() {
+                let want = if star_set.contains(&it.email_id) {
+                    1
+                } else {
+                    0
+                };
+                if it.is_star != want {
+                    it.is_star = want;
+                    changed = true;
+                }
+            }
+            if changed {
+                let total = prev.total;
+                let new_snap = self.build_snapshot(key, items, total);
+                self.snapshots.write().unwrap().insert(key, new_snap);
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            self.signal();
+        }
+        Ok(any_changed)
+    }
+
     pub async fn sync_on_demand(self: &Arc<Self>, key: FolderKey) -> bool {
         if self.snapshot(key).is_none() {
             return false;
@@ -490,6 +564,7 @@ impl Store {
             }
             g.insert(key, std::time::Instant::now());
         }
+        let star_changed = self.sync_star_flags().await.unwrap_or(false);
         let res = if key.kind == MailboxKind::Inbox
             && !key.trash
             && !key.starred
@@ -501,6 +576,7 @@ impl Store {
         };
         match res {
             Ok(changed) => {
+                let changed = changed || star_changed;
                 if changed {
                     self.signal();
                 }
@@ -508,7 +584,7 @@ impl Store {
             }
             Err(e) => {
                 warn!("客户端同步 {} 失败: {}", key.kind.name(), e);
-                false
+                star_changed
             }
         }
     }
@@ -1160,6 +1236,9 @@ impl Store {
                 tick += 1;
                 if let Err(e) = me.refresh_custom_folders().await {
                     debug!("轮询刷新自定义文件夹列表失败: {}", e);
+                }
+                if let Err(e) = me.sync_star_flags().await {
+                    debug!("轮询同步星标状态失败: {}", e);
                 }
                 let reconcile = tick % 10 == 0;
                 let keys: Vec<FolderKey> = me.snapshots.read().unwrap().keys().copied().collect();

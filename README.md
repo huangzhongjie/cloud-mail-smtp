@@ -200,7 +200,9 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 #### 星标（Starred）行为
 
 - `Starred` 是虚拟视图而非上游自定义文件夹：数据源为 `/api/star/list`，只列出未进回收站（`isDel=0`）且已加星的邮件；跨账号、跨收/发件类型，也可同时出现在原邮箱里。
-- 在任何邮箱用 `STORE +FLAGS (\Flagged)` 加星、`-FLAGS (\Flagged)` 取消星标，会调用 `/api/star/add`、`/api/star/cancel` 与网页端同步；在 `Starred` 内取消星标只会把它移出该视图，不会删除邮件。
+- 双向同步：
+  - 客户端 → 网页：在任何邮箱用 `STORE ±FLAGS (\Flagged)` 会调用 `/api/star/add`、`/api/star/cancel` 立即写回上游。
+  - 网页 → 客户端：由于上游 `/email/latest` 只返回 `emailId/accountId/userId` 不含 `isStar`，桥接在每次后台轮询和按需同步（5 秒节流）时额外拉取完整的 `/api/star/list` 星标集合，对齐所有已缓存邮箱里的 `is_star` 与 `Starred` 视图成员；有变化时唤醒 IDLE 推送 `FETCH (FLAGS ...)`，NOOP 也会先拉最新状态再执行 `sync_view`（而不是只看 EXISTS 数量）。
 - 上游星标接口只接受单封 `emailId`，桥接对多封 `STORE` 循环调用并逐条更新本地缓存。
 - `Starred` 不支持作为 `MOVE` 源或目标（避免把“打标签”误当“移目录”导致源邮件丢失/状态错乱），也不允许 `RENAME`/`DELETE`；在其中执行普通 `EXPUNGE` 会将邮件软删进回收站。
 - 单邮箱 `邮箱*` 模式不暴露跨邮箱聚合的 `Starred`（与 `Trash` 一致），多邮箱模式默认暴露。

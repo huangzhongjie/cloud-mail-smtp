@@ -569,18 +569,9 @@ impl Session {
             None => return Ok(()),
         };
         let store = self.st().clone();
-        if !store.sync_on_demand(key).await {
-            return Ok(());
-        }
-        if let Some(snap) = store.snapshot(key) {
-            let ids: Vec<u64> = snap.items.iter().map(|i| i.imap_uid).collect();
-            if ids.len() > self.known.len() && ids[..self.known.len()] == self.known[..] {
-                self.known = ids;
-                self.send(&format!("* {} EXISTS\r\n", self.known.len()))
-                    .await?;
-            }
-        }
-        Ok(())
+        let _ = store.sync_on_demand(key).await;
+        // 星标、已读等 FLAGS 变化以及移出邮件不会增加 EXISTS，必须走完整 sync_view 推送。
+        self.sync_view().await
     }
 
     async fn cmd_select(&mut self, tag: &str, readonly: bool, args: &[Tok]) -> io::Result<()> {

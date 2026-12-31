@@ -259,6 +259,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         body = self._read_body()
+        if u.path == "/__set_star":
+            # 测试辅助：直接改服务端星标集合，模拟用户在网页端操作，不经过桥接 /star/add
+            eid = int(body.get("emailId", 0))
+            if body.get("star"):
+                STATE["stars"].add(eid)
+            else:
+                STATE["stars"].discard(eid)
+            return self._json(ok({"stars": sorted(STATE["stars"])}))
         if u.path == "/__push":
             with LOCK:
                 STATE["next_id"] += 1

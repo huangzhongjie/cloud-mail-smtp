@@ -110,6 +110,17 @@ def mock_state():
     with urllib.request.urlopen(MOCK + "/__state") as r:
         return json.loads(r.read())
 
+def set_web_star(email_id, star):
+    """直接改模拟服务端的星标，模拟用户在网页端操作（不经过桥接 IMAP）。"""
+    req = urllib.request.Request(
+        MOCK + "/__set_star",
+        data=json.dumps({"emailId": email_id, "star": star}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req) as r:
+        r.read()
+
+
 
 def imap_login(user=USER, password=PASSWORD, tag="a1", port=IMAP_PORT):
     c = LineConn("127.0.0.1", port)
@@ -400,6 +411,61 @@ def test_starred_folder():
 
     c.send("s99 LOGOUT")
     c.read_until_tag("s99")
+    c.close()
+
+
+def test_web_star_sync():
+    print("== 网页端加/取消星标同步到客户端 ==")
+    set_web_star(1, False)
+    set_web_star(2, False)
+    c, ok, _ = imap_login(tag="w0")
+    check(ok, "网页星标同步测试登录")
+    select(c, "w1", "INBOX")
+    m = msgid_to_uid(c, "w1m")
+    u1 = m["msg1@ext.com"]
+
+    # 1. IDLE 在线时网页加星：轮询星标对齐后主动推送包含 \Flagged 的 FETCH 属性更新。
+    c.send("w2 IDLE")
+    check(c.readline().startswith(b"+ idling"), "INBOX 进入 IDLE")
+    set_web_star(1, True)
+    got_flag_push = False
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        line = c.readline(timeout=max(1, int(deadline - time.time())))
+        if b"FETCH" in line and b"\\Flagged" in line and f"UID {u1}".encode() in line:
+            got_flag_push = True
+            break
+    check(got_flag_push, "网页加星后 IDLE 主动收到该邮件的 \\Flagged 推送")
+    c.send("DONE")
+    check(b"w2 OK" in c.read_until_tag("w2")[-1], "IDLE 正常结束")
+
+    # 2. 网页取消星标后，客户端 NOOP 触发按需星标对齐并通过 sync_view 推送/更新 FLAGS。
+    set_web_star(1, False)
+    time.sleep(5.3)  # 越过 5 秒按需同步节流
+    c.send("w3 NOOP")
+    noop_lines = c.read_until_tag("w3")
+    c.send(f"w4 UID FETCH {u1} (FLAGS)")
+    f_lines = c.read_until_tag("w4")
+    f_join = b"\n".join(f_lines)
+    check(not (b"\\Flagged" in f_join), f"网页取消星标后客户端看到 FLAGS 已去掉 \\Flagged: {f_join[:160]!r}")
+
+    # 3. Starred 虚拟目录也已打开缓存时，网页加星通过 NOOP 同步进 Starred，取消后移出。
+    select(c, "w5", "Starred")
+    set_web_star(2, True)
+    time.sleep(5.3)
+    c.send("w6 NOOP")
+    c.read_until_tag("w6")
+    ms = msgid_to_uid(c, "w6m")
+    check("msg2@ext.com" in ms, "网页给邮件 2 加星后 Starred 目录同步出现邮件 2")
+    set_web_star(2, False)
+    time.sleep(5.3)
+    c.send("w7 NOOP")
+    c.read_until_tag("w7")
+    ms2 = msgid_to_uid(c, "w7m")
+    check("msg2@ext.com" not in ms2, "网页取消邮件 2 星标后 Starred 目录同步移除邮件 2")
+
+    c.send("w99 LOGOUT")
+    c.read_until_tag("w99")
     c.close()
 
 # ---------------- 回收站与自定义文件夹 ----------------
@@ -1067,6 +1133,7 @@ if __name__ == "__main__":
     if USE_TLS:
         test_tls()
     else:
+        test_web_star_sync()
         test_imap_multi()
         test_starred_folder()
         test_trash_and_custom_folders()
