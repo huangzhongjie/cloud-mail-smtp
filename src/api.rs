@@ -443,12 +443,24 @@ impl ApiClient {
     }
 
     pub async fn mark_read(&self, ids: &[u64]) -> Result<(), ApiError> {
+        self.mark_seen_state(ids, true).await
+    }
+
+    pub async fn mark_unread(&self, ids: &[u64]) -> Result<(), ApiError> {
+        self.mark_seen_state(ids, false).await
+    }
+
+    async fn mark_seen_state(&self, ids: &[u64], read: bool) -> Result<(), ApiError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let unread = if read { 1 } else { 0 };
         for chunk in ids.chunks(95) {
             self.request(
                 Method::PUT,
                 "/api/email/read",
                 &[],
-                Some(&json!({ "emailIds": chunk })),
+                Some(&json!({ "emailIds": chunk, "unread": unread })),
             )
             .await?;
         }

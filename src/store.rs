@@ -88,9 +88,20 @@ pub enum LoginMode {
 
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    /// 按本文件夹 IMAP UID（imap_uid）升序排列。
     pub items: Vec<EmailItem>,
     pub total: u64,
     pub uid_validity: u32,
+    /// 下一个将分配的 UID，严格单调递增（不受最大邮件移出影响）。
+    pub uid_next: u64,
+}
+
+#[derive(Default)]
+struct FolderUidMap {
+    next_uid: u64,
+    /// 仅保存在当前文件夹内存活邮件的 email_id -> IMAP UID；
+    /// 移出后再回来会分配新 UID，确保客户端增量同步一定能发现。
+    active: HashMap<u64, u64>,
 }
 
 enum RangeFetch {
@@ -146,6 +157,8 @@ pub struct Store {
     accounts: RwLock<Vec<Account>>,
     custom_folders: RwLock<Vec<CustomFolder>>,
     snapshots: RwLock<HashMap<FolderKey, Arc<Snapshot>>>,
+    uid_maps: Mutex<HashMap<FolderKey, FolderUidMap>>,
+    uid_validity: u32,
     deleted: Mutex<HashSet<u64>>,
     rendered: Mutex<HashMap<u64, Arc<Rendered>>>,
     meta: Mutex<HashMap<u64, Arc<Rendered>>>,
@@ -167,6 +180,10 @@ impl Store {
             accounts: RwLock::new(Vec::new()),
             custom_folders: RwLock::new(Vec::new()),
             snapshots: RwLock::new(HashMap::new()),
+            uid_maps: Mutex::new(HashMap::new()),
+            // 每次桥接启动生成新的 UIDVALIDITY：重启后本地 UID 重新分配，
+            // 客户端看到 UIDVALIDITY 变化会自动清空旧 UID 映射重同步。
+            uid_validity: (Utc::now().timestamp().unsigned_abs() % 2_000_000_000) as u32 + 1,
             deleted: Mutex::new(HashSet::new()),
             rendered: Mutex::new(HashMap::new()),
             meta: Mutex::new(HashMap::new()),
@@ -281,6 +298,60 @@ impl Store {
         self.snapshots.read().unwrap().get(&key).cloned()
     }
 
+    pub fn uid_validity(&self) -> u32 {
+        self.uid_validity
+    }
+
+    pub fn uid_next_for(&self, key: FolderKey) -> u64 {
+        self.uid_maps
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|m| m.next_uid.max(1))
+            .unwrap_or(1)
+    }
+
+    /// 为给定上游邮件集合分配/复用本文件夹 IMAP UID，并按 IMAP UID 升序返回。
+    /// 留在文件夹里的邮件保持原 UID；新出现或移出后返回的邮件分配更大的新 UID。
+    fn build_snapshot(
+        &self,
+        key: FolderKey,
+        mut items: Vec<EmailItem>,
+        total: u64,
+    ) -> Arc<Snapshot> {
+        items.sort_by_key(|i| i.email_id);
+        items.dedup_by_key(|i| i.email_id);
+        let uid_next = {
+            let mut maps = self.uid_maps.lock().unwrap();
+            let map = maps.entry(key).or_insert_with(|| FolderUidMap {
+                next_uid: 1,
+                active: HashMap::new(),
+            });
+            let mut active = HashMap::with_capacity(items.len());
+            for it in items.iter_mut() {
+                let uid = match map.active.get(&it.email_id) {
+                    Some(uid) => *uid,
+                    None => {
+                        let u = map.next_uid.max(1);
+                        map.next_uid = u.saturating_add(1);
+                        u
+                    }
+                };
+                it.imap_uid = uid;
+                active.insert(it.email_id, uid);
+            }
+            map.active = active;
+            map.next_uid.max(1)
+        };
+        items.sort_by_key(|i| i.imap_uid);
+        Arc::new(Snapshot {
+            items,
+            total,
+            uid_validity: self.uid_validity,
+            uid_next,
+        })
+    }
+
     pub async fn ensure_snapshot(
         self: &Arc<Self>,
         key: FolderKey,
@@ -289,13 +360,9 @@ impl Store {
             return Ok(s);
         }
         self.refresh_mailbox(key, true).await?;
-        Ok(self.snapshot(key).unwrap_or_else(|| {
-            Arc::new(Snapshot {
-                items: Vec::new(),
-                total: 0,
-                uid_validity: 1,
-            })
-        }))
+        Ok(self
+            .snapshot(key)
+            .unwrap_or_else(|| self.build_snapshot(key, Vec::new(), 0)))
     }
 
     pub async fn probe_total(&self, key: FolderKey) -> Result<u64, ApiError> {
@@ -312,6 +379,8 @@ impl Store {
 
         let prev = self.snapshot(key);
         let mut items: Vec<EmailItem> = prev.as_ref().map(|s| s.items.clone()).unwrap_or_default();
+        items.sort_by_key(|i| i.email_id);
+        items.dedup_by_key(|i| i.email_id);
 
         let mut total: u64;
 
@@ -336,14 +405,7 @@ impl Store {
             }
         }
 
-        items.sort_by_key(|i| i.email_id);
-        items.dedup_by_key(|i| i.email_id);
-
-        let new_snap = Arc::new(Snapshot {
-            items,
-            total,
-            uid_validity: 1,
-        });
+        let new_snap = self.build_snapshot(key, items, total);
 
         let changed = match &prev {
             None => true,
@@ -361,7 +423,9 @@ impl Store {
             None => return Ok(false),
         };
         let mut items: Vec<EmailItem> = prev.items.clone();
-        let mut cursor = items.last().map(|i| i.email_id).unwrap_or(0);
+        items.sort_by_key(|i| i.email_id);
+        items.dedup_by_key(|i| i.email_id);
+        let mut cursor = items.iter().map(|i| i.email_id).max().unwrap_or(0);
         let mut changed = false;
         for _ in 0..20 {
             let batch = self.api.email_latest(key.account_id, cursor).await?;
@@ -388,14 +452,8 @@ impl Store {
         if !changed {
             return Ok(false);
         }
-        items.sort_by_key(|i| i.email_id);
-        items.dedup_by_key(|i| i.email_id);
         let total = items.len() as u64;
-        let new_snap = Arc::new(Snapshot {
-            items,
-            total,
-            uid_validity: prev.uid_validity,
-        });
+        let new_snap = self.build_snapshot(key, items, total);
         self.snapshots.write().unwrap().insert(key, new_snap);
         Ok(true)
     }
@@ -688,6 +746,18 @@ impl Store {
         self.api.mark_read(ids).await?;
         for id in ids {
             self.patch_item_any(*id, |it| it.unread = 1);
+        }
+        self.signal();
+        Ok(())
+    }
+
+    pub async fn set_unseen(self: &Arc<Self>, ids: &[u64]) -> Result<(), ApiError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.api.mark_unread(ids).await?;
+        for id in ids {
+            self.patch_item_any(*id, |it| it.unread = 0);
         }
         self.signal();
         Ok(())
@@ -1225,6 +1295,46 @@ fn snapshot_changed(a: &Snapshot, b: &Snapshot) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imap_uids_are_per_folder_monotonic_and_never_reused() {
+        let cfg = Config::for_test("http://127.0.0.1:1");
+        let store = Store::new(cfg, "admin@example.com", "secret");
+        let key = FolderKey::standard(MailboxKind::Inbox, None);
+        let items = |ids: &[u64]| {
+            ids.iter()
+                .map(|id| EmailItem {
+                    email_id: *id,
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let s1 = store.build_snapshot(key, items(&[10, 20, 30]), 3);
+        assert_eq!(
+            s1.items.iter().map(|i| i.imap_uid).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(s1.uid_next, 4);
+
+        // 最高 UID 邮件 30 移出，同时更小 email_id 的邮件 25 移入：新 UID 必须大于旧最大 UID，UIDNEXT 不倒退。
+        let s2 = store.build_snapshot(key, items(&[10, 20, 25]), 3);
+        let uid25 = s2.items.iter().find(|i| i.email_id == 25).unwrap().imap_uid;
+        assert_eq!(uid25, 4);
+        assert_eq!(
+            s2.items.iter().map(|i| i.imap_uid).collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        assert_eq!(s2.uid_next, 5);
+
+        // 全部移出再回来也拿全新 UID，不复用旧 UID；不同文件夹 UID 命名空间独立。
+        let s3 = store.build_snapshot(key, items(&[]), 0);
+        assert!(s3.items.is_empty() && s3.uid_next == 5);
+        let s4 = store.build_snapshot(key, items(&[10]), 1);
+        assert_eq!(s4.items[0].imap_uid, 5);
+        let trash = store.build_snapshot(FolderKey::trash(), items(&[10]), 1);
+        assert_eq!(trash.items[0].imap_uid, 1);
+    }
 
     #[test]
     fn custom_folder_listing_avoids_builtin_collisions() {
