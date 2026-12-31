@@ -18,7 +18,11 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     engine
         .decode(&cleaned)
         .ok()
-        .or_else(|| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned).ok())
+        .or_else(|| {
+            base64::engine::general_purpose::STANDARD_NO_PAD
+                .decode(&cleaned)
+                .ok()
+        })
         .or_else(|| {
             base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .decode(cleaned.trim_end_matches('='))
@@ -46,7 +50,11 @@ pub fn parse_seq_set(input: &str, max: u32) -> Option<Vec<u32>> {
         if let Some((a, b)) = part.split_once(':') {
             let start = parse_num(a)?;
             let end = parse_num(b)?;
-            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+            let (lo, hi) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
             let hi = hi.min(max);
             // 防止 `1:4294967295` 这类恶意区间导致内存爆炸
             if hi > lo.saturating_add(100_000) {
@@ -88,6 +96,95 @@ pub fn parse_create_time(s: &str) -> Option<DateTime<Utc>> {
 /// 解析 IMAP SEARCH 日期：`01-Jan-2026`。
 pub fn parse_imap_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s.trim(), "%d-%b-%Y").ok()
+}
+
+/// IMAP modified UTF-7（RFC 3501）编码邮箱名。
+pub fn encode_imap_mailbox(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut non_ascii = Vec::new();
+    let flush = |buf: &mut Vec<char>, out: &mut String| {
+        if buf.is_empty() {
+            return;
+        }
+        let mut utf16 = Vec::new();
+        for ch in buf.drain(..) {
+            let mut b = [0u16; 2];
+            for u in ch.encode_utf16(&mut b).iter() {
+                utf16.extend_from_slice(&u.to_be_bytes());
+            }
+        }
+        let b64 = base64::engine::general_purpose::STANDARD_NO_PAD
+            .encode(utf16)
+            .replace('/', ",");
+        out.push('&');
+        out.push_str(&b64);
+        out.push('-');
+    };
+    for ch in s.chars() {
+        if (' '..='~').contains(&ch) {
+            flush(&mut non_ascii, &mut out);
+            if ch == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            non_ascii.push(ch);
+        }
+    }
+    flush(&mut non_ascii, &mut out);
+    out
+}
+
+/// 解码 IMAP modified UTF-7 邮箱名；不含转义段时原样返回（兼容直接传 UTF-8 的客户端）。
+pub fn decode_imap_mailbox(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '&' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < chars.len() && chars[end] != '-' {
+            end += 1;
+        }
+        if end >= chars.len() {
+            // 未闭合的 &：若原文本身含非 ASCII 则视为原始 UTF-8，否则保留 '&'。
+            out.push('&');
+            i += 1;
+            continue;
+        }
+        if end == i + 1 {
+            out.push('&');
+            i = end + 1;
+            continue;
+        }
+        let token: String = chars[i + 1..end].iter().collect();
+        let b64 = token.replace(',', "/");
+        let padded = format!("{}{}", b64, "=".repeat((4 - b64.len() % 4) % 4));
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(padded.as_bytes())
+            .ok()
+            .filter(|b| b.len() % 2 == 0);
+        let Some(bytes) = decoded else {
+            out.push_str(&chars[i..=end].iter().collect::<String>());
+            i = end + 1;
+            continue;
+        };
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        match String::from_utf16(&units) {
+            Ok(text) => out.push_str(&text),
+            Err(_) => out.push_str(&chars[i..=end].iter().collect::<String>()),
+        }
+        i = end + 1;
+    }
+    out
 }
 
 /// IMAP quoted string（转义 `"` 与 `\`，控制字符替换为空格）。
@@ -286,7 +383,11 @@ pub fn parse_id_set(input: &str, max: u64) -> Option<Vec<u64>> {
         if let Some((a, b)) = part.split_once(':') {
             let start = parse_num(a)?;
             let end = parse_num(b)?;
-            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+            let (lo, hi) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
             let hi = hi.min(max);
             // 防止超大区间导致内存爆炸
             if hi > lo.saturating_add(100_000) {
@@ -472,6 +573,25 @@ mod tests {
         assert_eq!(encode_header_value("Hello"), "Hello");
         let e = encode_header_value("你好");
         assert!(e.starts_with("=?UTF-8?B?"));
+    }
+
+    #[test]
+    fn modified_utf7_mailbox() {
+        for s in [
+            "INBOX",
+            "Sent:admin@example.com",
+            "工作",
+            "项目 A&B/子文件夹",
+            "&-混合",
+        ] {
+            let encoded = encode_imap_mailbox(s);
+            assert!(encoded.is_ascii(), "{encoded} 应为纯 ASCII");
+            assert_eq!(decode_imap_mailbox(&encoded), s);
+        }
+        assert_eq!(encode_imap_mailbox("A&B"), "A&-B");
+        assert_eq!(decode_imap_mailbox("A&-B"), "A&B");
+        assert_eq!(decode_imap_mailbox("直接中文"), "直接中文");
+        assert_eq!(decode_imap_mailbox("未闭合&abc"), "未闭合&abc");
     }
 
     #[test]

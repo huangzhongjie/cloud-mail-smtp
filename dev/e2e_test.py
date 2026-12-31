@@ -150,6 +150,7 @@ def test_imap_multi():
     for name in [
         b'"INBOX"',
         b'"Sent"',
+        b'"Trash"',
         b'"admin@example.com"',
         b'"Sent:admin@example.com"',
         b'"alias@example.com"',
@@ -158,6 +159,15 @@ def test_imap_multi():
         check(name in joined, f"LIST 含文件夹 {name.decode()}")
     check(b'(\\HasNoChildren) "/" "admin@example.com"' in joined, "邮箱文件夹带 \\HasNoChildren")
     check(b'(\\HasNoChildren) "/" "INBOX"' in joined, "INBOX 带 \\HasNoChildren")
+
+    check(b'"Trash"' in joined and b'\\Trash' in joined, "LIST 暴露回收站 Trash 和 \\Trash 属性")
+    c.send('a3s LIST (SPECIAL-USE) "" "*"')
+    special_lines = c.read_until_tag("a3s")
+    special_joined = b"\n".join(special_lines)
+    check(
+        b"a3s OK" in special_lines[-1] and b'"Trash"' in special_joined and b'"Sent"' in special_joined and b'"admin@example.com"' not in special_joined,
+        "LIST (SPECIAL-USE) 只返回 Trash 与 Sent 特殊用途邮箱",
+    )
 
     # 各文件夹的邮件数
     s = select(c, "a4", "INBOX")
@@ -303,7 +313,11 @@ def test_imap_multi():
     )
 
     c.send('a24 CREATE "Drafts"')
-    check(b"a24 NO" in c.read_until_tag("a24")[-1], "CREATE 被拒绝")
+    check(b"a24 OK" in c.read_until_tag("a24")[-1], "CREATE 自定义文件夹成功")
+    c.send('a24r RENAME "Drafts" "DraftsTmp"')
+    check(b"a24r OK" in c.read_until_tag("a24r")[-1], "RENAME 自定义文件夹成功")
+    c.send('a24d DELETE "DraftsTmp"')
+    check(b"a24d OK" in c.read_until_tag("a24d")[-1], "DELETE 自定义文件夹成功")
     c.send("a25 APPEND INBOX")
     check(b"a25 NO" in c.read_until_tag("a25")[-1], "APPEND 被拒绝")
 
@@ -323,6 +337,178 @@ def test_imap_multi():
         c2.close()
 
     check(select(c, "a26", "INBOX") != b"", "会话仍可用")
+    c.close()
+
+
+# ---------------- 回收站与自定义文件夹 ----------------
+
+def imap_utf7_encode(s):
+    out = []
+    buf = []
+
+    def flush():
+        if not buf:
+            return
+        raw = "".join(buf).encode("utf-16-be")
+        token = base64.b64encode(raw).decode().rstrip("=").replace("/", ",")
+        out.append("&" + token + "-")
+        buf.clear()
+
+    for ch in s:
+        code = ord(ch)
+        if 0x20 <= code <= 0x7E:
+            flush()
+            out.append("&-" if ch == "&" else ch)
+        else:
+            buf.append(ch)
+    flush()
+    return "".join(out)
+
+
+def uid_fetch_uids(c, tag):
+    c.send(f"{tag} UID FETCH 1:* (UID)")
+    lines = c.read_until_tag(tag)
+    uids = []
+    for line in lines:
+        m = re.search(rb"\bUID (\d+)", line)
+        if m:
+            uids.append(int(m.group(1)))
+    return uids
+
+
+def test_trash_and_custom_folders():
+    print("== 回收站与自定义文件夹 ==")
+    c, ok, _ = imap_login(tag="t0")
+    check(ok, "回收站/文件夹测试登录")
+
+    # 中文名称使用 RFC 3501 modified UTF-7， LIST 中不能出现原始 UTF-8 中文。
+    folder_cn = "工作"
+    folder_enc = imap_utf7_encode(folder_cn)
+    check(folder_enc.isascii(), "中文文件夹编码为 ASCII")
+    c.send(f'a1 CREATE "{folder_enc}"')
+    check(b"a1 OK" in c.read_until_tag("a1")[-1], "CREATE 中文自定义文件夹")
+    c.send('a2 LIST "" "*"')
+    joined = b"\n".join(c.read_until_tag("a2"))
+    check(folder_enc.encode() in joined and folder_cn.encode() not in joined, "LIST 返回 modified UTF-7 中文名")
+
+    # 同名内置邮箱冲突避让：上游允许叫 Trash 的自定义文件夹，桥接映射到 Folders/Trash。
+    c.send('a3 CREATE "Trash"')
+    check(b"a3 OK" in c.read_until_tag("a3")[-1], "可创建与 Trash 同名的上游自定义文件夹")
+    c.send('a4 LIST "" "*"')
+    joined = b"\n".join(c.read_until_tag("a4"))
+    check(b'"Folders/Trash"' in joined, "冲突文件夹映射到 Folders/Trash 且不遮蔽内置 Trash")
+
+    # 移动普通邮件到中文自定义文件夹：跨账号/跨收发件都走 folderId，不带账号/type 过滤。
+    select(c, "a5", "INBOX")
+    check(exists_count(select(c, "a5", "INBOX")) == 2, "进入测试前聚合 INBOX 为 2 封（邮件4已在回收站）")
+    c.send(f'a6 UID MOVE 2 "{folder_enc}"')
+    lines = c.read_until_tag("a6")
+    check(b"a6 OK" in lines[-1], "MOVE INBOX 邮件到自定义文件夹成功")
+    st = mock_state()
+    emap = {e["emailId"]: e for e in st["emails"]}
+    check(emap[2]["folderId"] > 0 and emap[2]["isDel"] == 0, "邮件2 folderId 已更新且仍在正常邮件中")
+    fid = emap[2]["folderId"]
+    check(select(c, "a7", folder_enc) != b"" and exists_count(select(c, "a7", folder_enc)) == 1, "SELECT 自定义文件夹可见邮件2")
+
+    # COPY 上游不支持，必须无副作用地拒绝。
+    c.send(f'a8 UID COPY 2 "INBOX"')
+    lines = c.read_until_tag("a8")
+    check(b"a8 NO" in lines[-1], "COPY 明确返回 NO 而非伪装成删除/移动")
+    check(any(e["emailId"] == 2 and e["folderId"] == fid for e in mock_state()["emails"]), "COPY 失败后邮件未丢")
+
+    # 把发件箱邮件3也移入同一自定义文件夹，验证跨收发件列表。
+    select(c, "a9", "Sent")
+    c.send(f'a10 UID MOVE 3 "{folder_enc}"')
+    check(b"a10 OK" in c.read_until_tag("a10")[-1], "发件箱邮件可移入自定义文件夹")
+    check(exists_count(select(c, "a11", folder_enc)) == 2, "自定义文件夹同时含收件和发件")
+
+    # 自定义文件夹移出回默认邮箱（folderId=0，类型/账号保持不变）。
+    select(c, "a12", folder_enc)
+    c.send('a13 UID MOVE 3 Sent')
+    check(b"a13 OK" in c.read_until_tag("a13")[-1], "自定义文件夹邮件移回默认邮箱")
+    check(exists_count(select(c, "a14", "Sent")) == 1, "邮件3回到 Sent")
+
+    # 普通邮件 MOVE 到回收站：走软删除 isDel=2，而非直接物理删除。
+    select(c, "a15", "INBOX")
+    c.send('a16 UID MOVE 1 Trash')
+    lines = c.read_until_tag("a16")
+    check(b"a16 OK" in lines[-1] and any(b"EXPUNGE" in l for l in lines), "MOVE 到 Trash 从源邮箱 EXPUNGE")
+    emap = {e["emailId"]: e for e in mock_state()["emails"]}
+    check(emap[1]["isDel"] == 2, "普通 MOVE 到 Trash 后 isDel=2 而非物理删除")
+    trash_sel = select(c, "a17", "Trash")
+    check(1 in uid_fetch_uids(c, "a17u") and exists_count(trash_sel) >= 2, "Trash 可见邮件1与原回收站邮件4")
+
+    # 回收站邮件直接 MOVE 到自定义文件夹：先 restore，再 move 到目标 folderId。
+    c.send(f'a18 UID MOVE 1 "{folder_enc}"')
+    check(b"a18 OK" in c.read_until_tag("a18")[-1], "回收站邮件 MOVE 到自定义文件夹")
+    st = mock_state()
+    check(st["restored"] and 1 in st["restored"][-1], "调用了 /api/email/restore")
+    emap = {e["emailId"]: e for e in st["emails"]}
+    check(emap[1]["isDel"] == 0 and emap[1]["folderId"] == fid, "邮件1已恢复并位于目标自定义文件夹")
+
+    # 回收站邮件 MOVE 回默认邮箱：恢复到 folderId=0 的原始默认邮箱。
+    c.send('a19 UID MOVE 4 INBOX')
+    check(b"a19 OK" in c.read_until_tag("a19")[-1], "回收站 MOVE 到 INBOX")
+    # 把邮件4软删回回收站，保持后续单邮箱模式 INBOX=2 的原有基线。
+    select(c, "a19b", "INBOX")
+    c.send('a19c UID MOVE 4 Trash')
+    check(b"a19c OK" in c.read_until_tag("a19c")[-1], "邮件4回到回收站作为基线")
+
+    # Trash 内标记删除 + EXPUNGE 必须调用 /trashDelete（而非普通 /delete）。
+    select(c, "a20", "Trash")
+    c.send('a21 UID STORE 4 +FLAGS (\\Deleted)')
+    c.read_until_tag("a21")
+    c.send('a22 UID EXPUNGE 4')
+    lines = c.read_until_tag("a22")
+    check(b"a22 OK" in lines[-1] and any(b"EXPUNGE" in l for l in lines), "Trash EXPUNGE 返回 EXPUNGE")
+    st = mock_state()
+    check(any(4 in batch for batch in st["trash_deleted"]), "回收站 EXPUNGE 调用了 trashDelete")
+    check(all(e["emailId"] != 4 for e in st["emails"]), "邮件4已从回收站删除")
+
+    # 回收站多页游标：125 封同一 createTime（测试复合游标 emailId 同值切分），
+    # 且后续页不返回 total，验证桥接不会把 total 覆盖成 0 或漏页。
+    req = urllib.request.Request(
+        MOCK + "/__seed_trash", data=json.dumps({"count": 125}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req) as r:
+        seeded_ids = json.loads(r.read())["data"]
+    time.sleep(5.3)  # 外部写入绕过桥接，越过 SELECT 的 5 秒按需同步节流窗口
+    s = select(c, "a23", "Trash")
+    check(exists_count(s) == len(seeded_ids), f"Trash 复合游标分页拉全 {len(seeded_ids)} 封: {exists_count(s)}")
+    sample_uid = seeded_ids[60]
+    c.send(f'a24 UID FETCH {sample_uid} (BODY.PEEK[])')
+    raw = b"\n".join(c.read_until_tag("a24"))
+    check(f"trash body {sample_uid}".encode() in raw, "回收站内邮件可经 /email/message 获取完整正文")
+
+    # 重命名中文文件夹、层级父项 LIST、重名冲突在 RENAME 时拦截。
+    folder_new = "归档/项目A"
+    folder_new_enc = imap_utf7_encode(folder_new)
+    c.send(f'a25 RENAME "{folder_enc}" "{folder_new_enc}"')
+    check(b"a25 OK" in c.read_until_tag("a25")[-1], "RENAME 中文为带 / 层级路径")
+    c.send('a26 LIST "" "%"')
+    list_pct = b"\n".join(c.read_until_tag("a26"))
+    parent_enc = imap_utf7_encode("归档").encode()
+    check(parent_enc in list_pct and b"\\HasChildren" in list_pct, "LIST % 展示层级父文件夹并标记 HasChildren")
+    c.send(f'a27 LIST "" "{folder_new_enc}"')
+    check(folder_new_enc.encode() in b"\n".join(c.read_until_tag("a27")), "LIST 精确匹配中文层级文件夹")
+
+    # 清理工作文件夹：邮件1仍原封不动移回默认邮箱，单邮箱模式保持基线 INBOX=2。
+    select(c, "a28", folder_new)
+    check(exists_count(select(c, "a28", folder_new)) == 2, "重命名后按新路径 SELECT 正常且保留邮件1、2")
+    select(c, "a28b", "INBOX")  # IMAP 不允许 DELETE 当前选中的邮箱
+    c.send(f'a29 DELETE "{folder_new_enc}"')
+    check(b"a29 OK" in c.read_until_tag("a29")[-1], "DELETE 自定义文件夹成功")
+    emap = {e["emailId"]: e for e in mock_state()["emails"]}
+    check(emap[1].get("folderId", 0) == 0 and emap[1]["isDel"] == 0 and emap[2].get("folderId", 0) == 0, "删除自定义文件夹后邮件回到 folderId=0 且未丢失")
+
+    # 删除上游“Trash”自定义文件夹（用映射后的 Folders/Trash 名称）。
+    c.send('a30 DELETE "Folders/Trash"')
+    check(b"a30 OK" in c.read_until_tag("a30")[-1], "可删除映射后的同名自定义文件夹")
+    c.send('a31 SELECT "INBOX"')
+    check(b"a31 OK" in c.read_until_tag("a31")[-1], "会话保持可用")
+    c.send("a32 LOGOUT")
+    c.read_until_tag("a32")
     c.close()
 
 
@@ -710,6 +896,7 @@ if __name__ == "__main__":
         test_tls()
     else:
         test_imap_multi()
+        test_trash_and_custom_folders()
         test_single_and_smtp()
         test_idle()
         test_poll_latest()

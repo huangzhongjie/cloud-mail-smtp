@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 use crate::api::{ApiClient, ApiError, EmailQuery, SendPayload};
 use crate::config::Config;
 use crate::mime::{self, AttData, AttMeta, Rendered};
-use crate::model::{Account, EmailItem};
+use crate::model::{Account, CustomFolder, EmailItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MailboxKind {
@@ -39,8 +39,39 @@ impl MailboxKind {
 pub struct FolderKey {
     pub kind: MailboxKind,
     pub account_id: Option<u64>,
-    /// 回收站标记：None=正常文件夹；Some(1)=回收站
-    pub is_del: Option<i32>,
+    /// 自定义文件夹 ID（Some(>0)）；None 表示默认邮箱或回收站。
+    pub folder_id: Option<u64>,
+    /// 是否为回收站（上游 folder=trash，isDel=2）。
+    pub trash: bool,
+}
+
+impl FolderKey {
+    pub fn standard(kind: MailboxKind, account_id: Option<u64>) -> Self {
+        Self {
+            kind,
+            account_id,
+            folder_id: None,
+            trash: false,
+        }
+    }
+
+    pub fn trash() -> Self {
+        Self {
+            kind: MailboxKind::Inbox,
+            account_id: None,
+            folder_id: None,
+            trash: true,
+        }
+    }
+
+    pub fn custom(folder_id: u64) -> Self {
+        Self {
+            kind: MailboxKind::Inbox,
+            account_id: None,
+            folder_id: Some(folder_id),
+            trash: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +144,7 @@ pub struct Store {
     pub cfg: Config,
     pub api: Arc<ApiClient>,
     accounts: RwLock<Vec<Account>>,
+    custom_folders: RwLock<Vec<CustomFolder>>,
     snapshots: RwLock<HashMap<FolderKey, Arc<Snapshot>>>,
     deleted: Mutex<HashSet<u64>>,
     rendered: Mutex<HashMap<u64, Arc<Rendered>>>,
@@ -133,6 +165,7 @@ impl Store {
             cfg,
             api,
             accounts: RwLock::new(Vec::new()),
+            custom_folders: RwLock::new(Vec::new()),
             snapshots: RwLock::new(HashMap::new()),
             deleted: Mutex::new(HashSet::new()),
             rendered: Mutex::new(HashMap::new()),
@@ -156,6 +189,11 @@ impl Store {
             debug!("  account {} -> {}", a.account_id, a.email);
         }
         *self.accounts.write().unwrap() = accounts;
+
+        if let Err(e) = self.refresh_custom_folders().await {
+            // 旧版未部署自定义文件夹接口时仍允许登录基本 INBOX/Sent。
+            warn!("读取自定义文件夹列表失败: {}", e);
+        }
 
         if self.r2_domain.read().unwrap().is_none() {
             match self.api.website_config().await {
@@ -218,93 +256,18 @@ impl Store {
         accounts.first().cloned()
     }
 
+    pub async fn refresh_custom_folders(&self) -> Result<(), ApiError> {
+        let list = self.api.custom_folders().await?;
+        *self.custom_folders.write().unwrap() = list;
+        Ok(())
+    }
+
+    pub fn custom_folders(&self) -> Vec<CustomFolder> {
+        self.custom_folders.read().unwrap().clone()
+    }
+
     pub fn folders(&self, mode: &LoginMode) -> Vec<Folder> {
-        let mut out = Vec::new();
-        match mode {
-            LoginMode::Single(addr) => {
-                if let Some(a) = self
-                    .accounts()
-                    .iter()
-                    .find(|a| a.email.eq_ignore_ascii_case(addr))
-                {
-                    out.push(Folder {
-                        name: "INBOX".to_string(),
-                        key: FolderKey {
-                            kind: MailboxKind::Inbox,
-                            account_id: Some(a.account_id),
-                            is_del: None,
-                        },
-                    });
-                    out.push(Folder {
-                        name: "Sent".to_string(),
-                        key: FolderKey {
-                            kind: MailboxKind::Sent,
-                            account_id: Some(a.account_id),
-                            is_del: None,
-                        },
-                    });
-                    out.push(Folder {
-                        name: "Trash".to_string(),
-                        key: FolderKey {
-                            kind: MailboxKind::Inbox,
-                            account_id: Some(a.account_id),
-                            is_del: Some(1),
-                        },
-                    });
-                }
-            }
-            LoginMode::Multi => {
-                out.push(Folder {
-                    name: "INBOX".to_string(),
-                    key: FolderKey {
-                        kind: MailboxKind::Inbox,
-                        account_id: None,
-                        is_del: None,
-                    },
-                });
-                out.push(Folder {
-                    name: "Sent".to_string(),
-                    key: FolderKey {
-                        kind: MailboxKind::Sent,
-                        account_id: None,
-                        is_del: None,
-                    },
-                });
-                out.push(Folder {
-                    name: "Trash".to_string(),
-                    key: FolderKey {
-                        kind: MailboxKind::Inbox,
-                        account_id: None,
-                        is_del: Some(1),
-                    },
-                });
-                let mut accs = self.accounts();
-                accs.sort_by_key(|a| a.account_id);
-                for a in accs {
-                    let e = a.email.trim().to_string();
-                    if e.is_empty() {
-                        continue;
-                    }
-                    out.push(Folder {
-                        name: e.clone(),
-                        key: FolderKey {
-                            kind: MailboxKind::Inbox,
-                            account_id: Some(a.account_id),
-                            is_del: None,
-                        },
-                    });
-                    out.push(Folder {
-                        name: format!("Sent:{}", e),
-                        key: FolderKey {
-                            kind: MailboxKind::Sent,
-                            account_id: Some(a.account_id),
-                            is_del: None,
-                        },
-                    });
-                }
-            }
-        }
-        out
+        build_folder_list(mode, &self.accounts(), &self.custom_folders())
     }
 
     pub fn find_folder(&self, mode: &LoginMode, name: &str) -> Option<Folder> {
@@ -348,48 +311,25 @@ impl Store {
         let _guard = self.refresh_lock.lock().await;
 
         let prev = self.snapshot(key);
-        let mut items: Vec<EmailItem> = prev
-            .as_ref()
-            .map(|s| s.items.clone())
-            .unwrap_or_default();
+        let mut items: Vec<EmailItem> = prev.as_ref().map(|s| s.items.clone()).unwrap_or_default();
 
         let mut total: u64;
 
-        if full || items.is_empty() {
+        if full || prev.is_none() {
             let (all, t) = self.fetch_all(key).await?;
             items = all;
             total = t;
         } else {
-            let newest = self
-                .api
-                .email_list(&self.query(key, 0, 50, 0))
-                .await?;
+            let newest = self.api.email_list(&self.query(key, 0, 50, 0)).await?;
             total = newest.total;
+            let got = newest.list.len();
             for mut it in newest.list {
                 it.partial = true;
                 upsert_item(&mut items, it);
             }
 
-            if total > items.len() as u64 {
-                let mut cursor = items.last().map(|i| i.email_id).unwrap_or(0);
-                for _ in 0..20 {
-                    let resp = self.api.email_list(&self.query(key, cursor, 50, 0)).await?;
-                    let n = resp.list.len();
-                    if n == 0 {
-                        break;
-                    }
-                    cursor = resp.list.last().map(|i| i.email_id).unwrap_or(cursor);
-                    for mut it in resp.list {
-                        it.partial = true;
-                        upsert_item(&mut items, it);
-                    }
-                    if n < 50 {
-                        break;
-                    }
-                }
-            }
-
-            if total != items.len() as u64 {
+            // 数量变化或首页已满说明中间页/删除项可能变化，直接完整对齐，避免错误游标导致漏项。
+            if total != items.len() as u64 || got >= 50 {
                 let (all, t) = self.fetch_all(key).await?;
                 items = all;
                 total = t;
@@ -414,10 +354,7 @@ impl Store {
         Ok(changed)
     }
 
-    pub async fn refresh_inbox_latest(
-        self: &Arc<Self>,
-        key: FolderKey,
-    ) -> Result<bool, ApiError> {
+    pub async fn refresh_inbox_latest(self: &Arc<Self>, key: FolderKey) -> Result<bool, ApiError> {
         let _guard = self.refresh_lock.lock().await;
         let prev = match self.snapshot(key) {
             Some(s) => s,
@@ -432,14 +369,12 @@ impl Store {
             if n == 0 {
                 break;
             }
-            cursor = batch
-                .iter()
-                .map(|i| i.email_id)
-                .max()
-                .unwrap_or(cursor);
+            cursor = batch.iter().map(|i| i.email_id).max().unwrap_or(cursor);
             for mut it in batch {
-                it.partial = false;
+                it.partial = true;
                 if let Ok(idx) = items.binary_search_by_key(&it.email_id, |i| i.email_id) {
+                    // latest 不返回 isStar，保留快照中已有的星标状态。
+                    it.is_star = items[idx].is_star;
                     items[idx] = it;
                 } else {
                     items.push(it);
@@ -478,7 +413,7 @@ impl Store {
             }
             g.insert(key, std::time::Instant::now());
         }
-        let res = if key.kind == MailboxKind::Inbox && key.is_del.is_none() {
+        let res = if key.kind == MailboxKind::Inbox && !key.trash && key.folder_id.is_none() {
             self.refresh_inbox_latest(key).await
         } else {
             self.refresh_mailbox(key, false).await
@@ -498,22 +433,7 @@ impl Store {
     }
 
     fn query(&self, key: FolderKey, email_id: u64, size: u32, time_sort: i32) -> EmailQuery {
-        let folder = if key.is_del == Some(1) {
-            Some("trash".to_string())
-        } else {
-            None
-        };
-        EmailQuery {
-            kind: key.kind.kind(),
-            account_id: key.account_id,
-            is_del: key.is_del,
-            folder,
-            time_sort,
-            email_id,
-            size,
-            full: false,
-            ..Default::default()
-        }
+        build_email_query(key, email_id, size, time_sort)
     }
 
     pub async fn full_item(&self, item: &EmailItem) -> Result<Arc<EmailItem>, ApiError> {
@@ -523,57 +443,13 @@ impl Store {
         if let Some(it) = self.full_items.lock().unwrap().get(&item.email_id).cloned() {
             return Ok(it);
         }
-        let kind = if item.kind == 1 {
-            MailboxKind::Sent
-        } else {
-            MailboxKind::Inbox
-        };
 
-        let mut found: Option<EmailItem> = None;
-
-        // 先在普通文件夹里找
-        let key = FolderKey {
-            kind,
-            account_id: None,
-            is_del: None,
-        };
-        let mut q = self.query(key, item.email_id.saturating_add(1), 1, 0);
-        q.full = true;
-        if !item.create_time.trim().is_empty() {
-            q.start_date = Some(item.create_time.clone());
-            q.end_date = Some(item.create_time.clone());
-        }
-        if let Ok(resp) = self.api.email_list(&q).await {
-            found = resp.list.into_iter().find(|e| e.email_id == item.email_id);
-        }
-
-        // 找不到则尝试回收站（folder=trash）
-        if found.is_none() {
-            let trash_key = FolderKey {
-                kind,
-                account_id: None,
-                is_del: Some(1),
-            };
-            let mut tq = self.query(trash_key, 0, 50, 0);
-            tq.full = true;
-            if let Ok(resp) = self.api.email_list(&tq).await {
-                found = resp.list.into_iter().find(|e| e.email_id == item.email_id);
-            }
-        }
-
-        let full = match found {
-            Some(mut it) => {
-                it.partial = false;
-                Arc::new(it)
-            }
-            None => {
-                warn!(
-                    "补齐邮件 {} 的完整记录失败（可能已被删除），改用摘要数据渲染",
-                    item.email_id
-                );
-                return Ok(Arc::new(item.clone()));
-            }
-        };
+        // 当前上游列表接口只返回摘要；完整正文、附件、Message-ID 统一走详情接口。
+        // 详情接口同时允许正常邮件和回收站邮件（isDel IN (0, 2)）。
+        let mut full = self.api.email_message(item.email_id).await?;
+        full.partial = false;
+        full.is_star = item.is_star;
+        let full = Arc::new(full);
         {
             let mut c = self.full_items.lock().unwrap();
             if c.len() >= 3000 {
@@ -602,9 +478,12 @@ impl Store {
         while set.join_next().await.is_some() {}
     }
 
-    async fn fetch_all(self: &Arc<Self>, key: FolderKey) -> Result<(Vec<EmailItem>, u64), ApiError> {
-        // 回收站走顺序分页，避免 timeSort/二分日期逻辑与 folder=trash 不兼容
-        if key.is_del == Some(1) {
+    async fn fetch_all(
+        self: &Arc<Self>,
+        key: FolderKey,
+    ) -> Result<(Vec<EmailItem>, u64), ApiError> {
+        // 回收站按 (createTime DESC, emailId DESC) 排序，走顺序复合游标分页。
+        if key.trash {
             return self.fetch_all_seq(key).await;
         }
         match self.fetch_all_parallel(key).await {
@@ -619,15 +498,31 @@ impl Store {
     async fn fetch_all_seq(&self, key: FolderKey) -> Result<(Vec<EmailItem>, u64), ApiError> {
         let mut all: Vec<EmailItem> = Vec::new();
         let mut cursor: u64 = 0;
+        let mut cursor_time: Option<String> = None;
         let mut total: u64 = 0;
-        for _ in 0..200 {
-            let resp = self.api.email_list(&self.query(key, cursor, 50, 0)).await?;
-            total = resp.total;
+        for page in 0..2000 {
+            let mut q = self.query(key, cursor, 50, 0);
+            q.create_time = cursor_time.clone();
+            let resp = self.api.email_list(&q).await?;
+            if page == 0 {
+                total = resp.total;
+            }
             if resp.list.is_empty() {
                 break;
             }
             let n = resp.list.len();
-            cursor = resp.list.last().map(|i| i.email_id).unwrap_or(cursor);
+            let last = resp.list.last().expect("non-empty page");
+            let next_cursor = last.email_id;
+            let next_time = last.create_time.clone();
+            if cursor != 0
+                && next_cursor == cursor
+                && Some(next_time.as_str()) == cursor_time.as_deref()
+            {
+                warn!("分页游标未前进，停止拉取 {}", key.kind.name());
+                break;
+            }
+            cursor = next_cursor;
+            cursor_time = Some(next_time);
             for mut it in resp.list {
                 it.partial = true;
                 all.push(it);
@@ -637,6 +532,7 @@ impl Store {
             }
         }
         all.sort_by_key(|i| i.email_id);
+        all.dedup_by_key(|i| i.email_id);
         Ok((all, total))
     }
 
@@ -822,10 +718,9 @@ impl Store {
         self.signal();
     }
 
-    pub fn remove_items(&self, ids: &[u64]) {
-        if ids.is_empty() {
-            return;
-        }
+    /// 邮件被移出当前文件夹（删除到回收站、彻底删除、MOVE 到别处）后同步本地缓存：
+    /// 当前文件夹立即精确移除，其余已缓存文件夹重新拉取，避免 SELECT 命中 5 秒节流读到旧快照。
+    pub async fn after_folder_change(self: &Arc<Self>, source: FolderKey, ids: &[u64]) {
         let set: HashSet<u64> = ids.iter().copied().collect();
         {
             let mut d = self.deleted.lock().unwrap();
@@ -833,21 +728,43 @@ impl Store {
                 d.remove(id);
             }
         }
-        let mut map = self.snapshots.write().unwrap();
-        for (_, snap) in map.iter_mut() {
-            let removed = snap
-                .items
-                .iter()
-                .filter(|i| set.contains(&i.email_id))
-                .count();
-            if removed == 0 {
-                continue;
+        {
+            let mut map = self.snapshots.write().unwrap();
+            if let Some(snap) = map.get(&source).cloned() {
+                let mut s = (*snap).clone();
+                let before = s.items.len();
+                s.items.retain(|i| !set.contains(&i.email_id));
+                let removed = before - s.items.len();
+                s.total = s.total.saturating_sub(removed as u64);
+                map.insert(source, Arc::new(s));
             }
-            let mut s = (**snap).clone();
-            s.items.retain(|i| !set.contains(&i.email_id));
-            s.total = s.total.saturating_sub(removed as u64);
-            *snap = Arc::new(s);
         }
+
+        let others: Vec<FolderKey> = self
+            .snapshots
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|k| **k != source)
+            .copied()
+            .collect();
+        for k in others {
+            if let Err(e) = self.refresh_mailbox(k, false).await {
+                debug!(
+                    "变更后刷新文件夹快照失败（{}），下次访问重拉: {}",
+                    e,
+                    k.kind.name()
+                );
+                self.snapshots.write().unwrap().remove(&k);
+            }
+        }
+        self.signal();
+    }
+
+    /// 自定义文件夹被删除后，邮件会回到默认邮箱且文件夹列表变化，清空邮件快照。
+    pub fn clear_snapshots(&self) {
+        self.snapshots.write().unwrap().clear();
+        self.signal();
     }
 
     fn patch_item_any(&self, id: u64, f: impl Fn(&mut EmailItem)) {
@@ -923,7 +840,24 @@ impl Store {
         } else {
             None
         };
-        let item: &EmailItem = full.as_deref().unwrap_or(item);
+        let fallback;
+        let item: &EmailItem = match full.as_deref() {
+            Some(f) => f,
+            None => {
+                fallback = {
+                    let mut it = item.clone();
+                    if it.text.trim().is_empty() && it.content.trim().is_empty() {
+                        it.text = if !it.summary.trim().is_empty() {
+                            it.summary.clone()
+                        } else {
+                            it.list_text.clone()
+                        };
+                    }
+                    it
+                };
+                &fallback
+            }
+        };
         let cacheable = !item.partial;
         let mut atts: Vec<AttData> = Vec::new();
         for a in item.regular_attachments() {
@@ -946,10 +880,7 @@ impl Store {
                         data,
                     });
                 }
-                Err(e) => warn!(
-                    "下载附件失败 email={} key={} : {}",
-                    item.email_id, a.key, e
-                ),
+                Err(e) => warn!("下载附件失败 email={} key={} : {}", item.email_id, a.key, e),
             }
         }
         let r = Arc::new(mime::render(item, &atts, &self.cfg.bridge_domain));
@@ -1012,11 +943,7 @@ impl Store {
                     return Ok(res);
                 }
                 Err(e) if e.transient() && attempt < 2 => {
-                    warn!(
-                        "发信临时失败（第 {} 次，准备重试）: {}",
-                        attempt + 1,
-                        e
-                    );
+                    warn!("发信临时失败（第 {} 次，准备重试）: {}", attempt + 1, e);
                     last_err = Some(e);
                 }
                 Err(e) => return Err(e),
@@ -1040,11 +967,7 @@ impl Store {
     }
 
     async fn latest_sent_id(&self) -> Option<u64> {
-        let key = FolderKey {
-            kind: MailboxKind::Sent,
-            account_id: None,
-            is_del: None,
-        };
+        let key = FolderKey::standard(MailboxKind::Sent, None);
         let mut q = self.query(key, 0, 1, 0);
         q.start_date = Some(fmt_dt(
             (Utc::now() - chrono::Duration::hours(1)).naive_utc(),
@@ -1054,11 +977,7 @@ impl Store {
     }
 
     async fn find_sent_match(&self, payload: &SendPayload, before_id: u64) -> Option<EmailItem> {
-        let key = FolderKey {
-            kind: MailboxKind::Sent,
-            account_id: None,
-            is_del: None,
-        };
+        let key = FolderKey::standard(MailboxKind::Sent, None);
         let mut q = self.query(key, 0, 5, 0);
         q.start_date = Some(fmt_dt(
             (Utc::now() - chrono::Duration::hours(1)).naive_utc(),
@@ -1113,9 +1032,11 @@ impl Store {
             loop {
                 iv.tick().await;
                 tick += 1;
+                if let Err(e) = me.refresh_custom_folders().await {
+                    debug!("轮询刷新自定义文件夹列表失败: {}", e);
+                }
                 let reconcile = tick % 10 == 0;
-                let keys: Vec<FolderKey> =
-                    me.snapshots.read().unwrap().keys().copied().collect();
+                let keys: Vec<FolderKey> = me.snapshots.read().unwrap().keys().copied().collect();
                 let mut errs = 0u32;
                 for key in keys {
                     let small = me
@@ -1136,7 +1057,8 @@ impl Store {
                         continue;
                     }
                     let res = if key.kind == MailboxKind::Inbox
-                        && key.is_del.is_none()
+                        && !key.trash
+                        && key.folder_id.is_none()
                         && !key_full
                         && !reconcile
                     {
@@ -1173,6 +1095,109 @@ impl Store {
     }
 }
 
+fn build_email_query(key: FolderKey, email_id: u64, size: u32, time_sort: i32) -> EmailQuery {
+    EmailQuery {
+        kind: key.kind.kind(),
+        account_id: if key.folder_id.is_some() || key.trash {
+            None
+        } else {
+            key.account_id
+        },
+        time_sort,
+        email_id,
+        size,
+        folder_id: key.folder_id.filter(|id| *id > 0),
+        trash: key.trash,
+        ..Default::default()
+    }
+}
+
+fn build_folder_list(
+    mode: &LoginMode,
+    accounts: &[Account],
+    custom_folders: &[CustomFolder],
+) -> Vec<Folder> {
+    let mut out = Vec::new();
+    match mode {
+        LoginMode::Single(addr) => {
+            if let Some(a) = accounts.iter().find(|a| a.email.eq_ignore_ascii_case(addr)) {
+                out.push(Folder {
+                    name: "INBOX".to_string(),
+                    key: FolderKey::standard(MailboxKind::Inbox, Some(a.account_id)),
+                });
+                out.push(Folder {
+                    name: "Sent".to_string(),
+                    key: FolderKey::standard(MailboxKind::Sent, Some(a.account_id)),
+                });
+            }
+        }
+        LoginMode::Multi => {
+            out.push(Folder {
+                name: "INBOX".to_string(),
+                key: FolderKey::standard(MailboxKind::Inbox, None),
+            });
+            out.push(Folder {
+                name: "Sent".to_string(),
+                key: FolderKey::standard(MailboxKind::Sent, None),
+            });
+            out.push(Folder {
+                name: "Trash".to_string(),
+                key: FolderKey::trash(),
+            });
+            let mut accs = accounts.to_vec();
+            accs.sort_by_key(|a| a.account_id);
+            for a in accs {
+                let e = a.email.trim().to_string();
+                if e.is_empty() {
+                    continue;
+                }
+                out.push(Folder {
+                    name: e.clone(),
+                    key: FolderKey::standard(MailboxKind::Inbox, Some(a.account_id)),
+                });
+                out.push(Folder {
+                    name: format!("Sent:{}", e),
+                    key: FolderKey::standard(MailboxKind::Sent, Some(a.account_id)),
+                });
+            }
+
+            // 自定义文件夹属于用户、跨邮箱。默认直接显示原名；若与内置/邮箱文件夹重名，
+            // 放到 Folders/ 前缀下保证 IMAP 名称唯一且永不遮蔽 INBOX/Sent/Trash。
+            let mut used: Vec<String> = out.iter().map(|f| f.name.to_ascii_lowercase()).collect();
+            for cf in custom_folders {
+                let base = cf.name.trim();
+                let base = if base.is_empty() {
+                    format!("Folder {}", cf.folder_id)
+                } else {
+                    base.to_string()
+                };
+                let mut candidate = if used
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(&base.to_ascii_lowercase()))
+                {
+                    format!("Folders/{}", base)
+                } else {
+                    base.clone()
+                };
+                let mut suffix = cf.folder_id;
+                while used
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(&candidate.to_ascii_lowercase()))
+                {
+                    candidate = format!("Folders/{} ({})", base, suffix);
+                    suffix = suffix.saturating_add(1);
+                }
+                used.push(candidate.to_ascii_lowercase());
+                out.push(Folder {
+                    name: candidate,
+                    key: FolderKey::custom(cf.folder_id),
+                });
+            }
+        }
+    }
+    out
+}
+
 fn upsert_item(items: &mut Vec<EmailItem>, item: EmailItem) {
     match items.binary_search_by_key(&item.email_id, |i| i.email_id) {
         Ok(idx) => items[idx] = item,
@@ -1185,7 +1210,12 @@ fn snapshot_changed(a: &Snapshot, b: &Snapshot) -> bool {
         return true;
     }
     for (x, y) in a.items.iter().zip(b.items.iter()) {
-        if x.email_id != y.email_id || x.unread != y.unread || x.is_star != y.is_star {
+        if x.email_id != y.email_id
+            || x.unread != y.unread
+            || x.is_star != y.is_star
+            || x.folder_id != y.folder_id
+            || x.is_del != y.is_del
+        {
             return true;
         }
     }
@@ -1197,12 +1227,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_folder_listing_avoids_builtin_collisions() {
+        let accounts = vec![
+            Account {
+                account_id: 1,
+                email: "admin@example.com".into(),
+                ..Default::default()
+            },
+            Account {
+                account_id: 2,
+                email: "alias@example.com".into(),
+                ..Default::default()
+            },
+        ];
+        let custom = vec![
+            CustomFolder {
+                folder_id: 5,
+                name: "工作".into(),
+            },
+            CustomFolder {
+                folder_id: 6,
+                name: "Trash".into(),
+            },
+        ];
+        let multi = build_folder_list(&LoginMode::Multi, &accounts, &custom);
+        let names: Vec<&str> = multi.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"Trash"));
+        assert!(names.contains(&"工作"));
+        assert!(names.contains(&"Folders/Trash"));
+        let trash = multi.iter().find(|f| f.name == "Trash").unwrap();
+        assert!(trash.key.trash);
+        let custom_trash = multi.iter().find(|f| f.name == "Folders/Trash").unwrap();
+        assert_eq!(custom_trash.key.folder_id, Some(6));
+        assert!(!custom_trash.key.trash);
+
+        let single = build_folder_list(
+            &LoginMode::Single("admin@example.com".into()),
+            &accounts,
+            &custom,
+        );
+        assert_eq!(single.len(), 2);
+        assert_eq!(build_email_query(trash.key, 10, 50, 0).trash, true);
+        assert_eq!(
+            build_email_query(custom_trash.key, 10, 50, 0).folder_id,
+            Some(6)
+        );
+    }
+
+    #[test]
     fn date_range_split() {
-        let (left, right) =
-            split_date_range("2026-01-01 00:00:00", "2026-12-31 23:59:59").unwrap();
+        let (left, right) = split_date_range("2026-01-01 00:00:00", "2026-12-31 23:59:59").unwrap();
         assert_eq!(left.0, "2026-01-01 00:00:00");
         assert_eq!(right.1, "2026-12-31 23:59:59");
-        assert!(left.1 < right.0, "左右区间不能重叠：{} vs {}", left.1, right.0);
+        assert!(
+            left.1 < right.0,
+            "左右区间不能重叠：{} vs {}",
+            left.1,
+            right.0
+        );
         assert!(split_date_range("2026-01-01 00:00:00", "2026-01-01 00:05:00").is_none());
     }
 }

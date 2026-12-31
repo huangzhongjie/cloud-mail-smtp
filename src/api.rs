@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
 
-use crate::model::{Account, EmailItem, EmailListData};
+use crate::model::{Account, CustomFolder, EmailItem, EmailListData};
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("cloud-mail api error (code={code}): {message}")]
@@ -141,24 +141,25 @@ pub async fn api_login(
 
 #[derive(Debug, Clone)]
 pub struct EmailQuery {
-    /// 0 收件 / 1 发件
+    /// 0 收件 / 1 发件（仅默认邮箱使用）
     pub kind: i32,
     /// 账号过滤：`None` = 全部邮箱（allReceive=1）；`Some(id)` = 单个邮箱（allReceive=0）
     pub account_id: Option<u64>,
-    /// 0 按最新在前（desc），1 按最旧在前（asc）
+    /// 0 按最新在前（desc），1 按最旧在前（asc）；回收站固定按时间+ID 倒序
     pub time_sort: i32,
     /// 游标邮件 id；0 表示第一页
     pub email_id: u64,
+    /// 回收站复合游标的 createTime（必须来自上一页最后一条）
+    pub create_time: Option<String>,
     pub size: u32,
-    pub full: bool,
     pub text: Option<String>,
     pub search_type: Option<String>,
     pub start_date: Option<String>,
     pub end_date: Option<String>,
-    /// 回收站过滤：None=正常邮件；Some(1)=回收站邮件
-    pub is_del: Option<i32>,
-    /// 文件夹标识：回收站为 Some("trash")
-    pub folder: Option<String>,
+    /// 自定义文件夹 ID；None 表示默认邮箱。自定义文件夹跨账号、跨收发件类型。
+    pub folder_id: Option<u64>,
+    /// true 时请求 `folder=trash`（后端对应 isDel=2，且包含全部邮箱和自定义文件夹）
+    pub trash: bool,
 }
 
 impl Default for EmailQuery {
@@ -168,14 +169,14 @@ impl Default for EmailQuery {
             account_id: None,
             time_sort: 0,
             email_id: 0,
+            create_time: None,
             size: 50,
-            full: true,
             text: None,
             search_type: None,
             start_date: None,
             end_date: None,
-            is_del: None,
-            folder: None,
+            folder_id: None,
+            trash: false,
         }
     }
 }
@@ -299,12 +300,7 @@ impl ApiClient {
                     if retry_server && server_retries < 5 {
                         server_retries += 1;
                         let delay = (300u64 * 2u64.pow(server_retries.min(4) as u32)).min(3000);
-                        warn!(
-                            "请求 {} 网络错误（{}），{}ms 后重试",
-                            path,
-                            e,
-                            delay
-                        );
+                        warn!("请求 {} 网络错误（{}），{}ms 后重试", path, e, delay);
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                         continue;
                     }
@@ -321,12 +317,7 @@ impl ApiClient {
                     if retry_server && status >= 500 && server_retries < 5 {
                         server_retries += 1;
                         let delay = (300u64 * 2u64.pow(server_retries.min(4) as u32)).min(3000);
-                        warn!(
-                            "{} 返回 {}（非 JSON），{}ms 后重试",
-                            path,
-                            status,
-                            delay
-                        );
+                        warn!("{} 返回 {}（非 JSON），{}ms 后重试", path, status, delay);
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                         continue;
                     }
@@ -344,10 +335,7 @@ impl ApiClient {
                 let delay = (300u64 * 2u64.pow(server_retries.min(4) as u32)).min(3000);
                 warn!(
                     "{} 返回 {}（{}），{}ms 后重试",
-                    path,
-                    status,
-                    env.code,
-                    delay
+                    path, status, env.code, delay
                 );
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 continue;
@@ -366,8 +354,7 @@ impl ApiClient {
                 same_token_retries = 0;
                 warn!(
                     "cloud-mail 登录态失效（401），第 {} 次重新登录后重试 {}",
-                    relogins,
-                    path
+                    relogins, path
                 );
                 match self.relogin(true).await {
                     Ok(_) => continue,
@@ -418,67 +405,18 @@ impl ApiClient {
     }
 
     pub async fn email_list(&self, q: &EmailQuery) -> Result<EmailListData, ApiError> {
-        let params: Vec<(String, String)>;
-
-        if q.folder.as_deref() == Some("trash") {
-            // 对齐 Web 端回收站请求：
-            // /api/email/list?folder=trash&emailId=0&size=50&searchType=subject&text=&startDate=&endDate=
-            params = vec![
-                ("folder".into(), "trash".into()),
-                ("emailId".into(), q.email_id.to_string()),
-                ("size".into(), q.size.min(50).to_string()),
-                (
-                    "searchType".into(),
-                    q.search_type
-                        .clone()
-                        .unwrap_or_else(|| "subject".to_string()),
-                ),
-                ("text".into(), q.text.clone().unwrap_or_default()),
-                ("startDate".into(), q.start_date.clone().unwrap_or_default()),
-                ("endDate".into(), q.end_date.clone().unwrap_or_default()),
-            ];
-        } else {
-            let mut p: Vec<(String, String)> = vec![
-                (
-                    "accountId".into(),
-                    q.account_id.unwrap_or(0).to_string(),
-                ),
-                (
-                    "allReceive".into(),
-                    if q.account_id.is_some() { "0".into() } else { "1".into() },
-                ),
-                ("type".into(), q.kind.to_string()),
-                ("size".into(), q.size.min(50).to_string()),
-                ("timeSort".into(), q.time_sort.to_string()),
-                ("full".into(), if q.full { "1".into() } else { "0".into() }),
-            ];
-            if q.email_id > 0 {
-                p.push(("emailId".into(), q.email_id.to_string()));
-            }
-            if let Some(t) = &q.text {
-                if !t.trim().is_empty() {
-                    p.push(("text".into(), t.clone()));
-                }
-            }
-            if let Some(s) = &q.search_type {
-                p.push(("searchType".into(), s.clone()));
-            }
-            if let Some(s) = &q.start_date {
-                p.push(("startDate".into(), s.clone()));
-            }
-            if let Some(s) = &q.end_date {
-                p.push(("endDate".into(), s.clone()));
-            }
-            if let Some(d) = q.is_del {
-                p.push(("isDel".into(), d.to_string()));
-            }
-            params = p;
-        }
-
+        let params = email_list_params(q);
         let data = self.get("/api/email/list", &params).await?;
         let resp: EmailListData =
             serde_json::from_value(data).map_err(|e| ApiError::new(500, e.to_string()))?;
         Ok(resp)
+    }
+
+    /// 按需读取单封邮件完整正文、附件与 Message-ID（列表接口只返回摘要）。
+    pub async fn email_message(&self, email_id: u64) -> Result<EmailItem, ApiError> {
+        let params = vec![("emailId".to_string(), email_id.to_string())];
+        let data = self.get("/api/email/message", &params).await?;
+        serde_json::from_value(data).map_err(|e| ApiError::new(500, e.to_string()))
     }
 
     pub async fn email_latest(
@@ -490,7 +428,11 @@ impl ApiClient {
             ("accountId".into(), account_id.unwrap_or(0).to_string()),
             (
                 "allReceive".into(),
-                if account_id.is_some() { "0".into() } else { "1".into() },
+                if account_id.is_some() {
+                    "0".into()
+                } else {
+                    "1".into()
+                },
             ),
             ("emailId".into(), email_id.to_string()),
         ];
@@ -501,72 +443,133 @@ impl ApiClient {
     }
 
     pub async fn mark_read(&self, ids: &[u64]) -> Result<(), ApiError> {
-        if ids.is_empty() {
-            return Ok(());
+        for chunk in ids.chunks(95) {
+            self.request(
+                Method::PUT,
+                "/api/email/read",
+                &[],
+                Some(&json!({ "emailIds": chunk })),
+            )
+            .await?;
         }
-        self.request(
-            Method::PUT,
-            "/api/email/read",
-            &[],
-            Some(&json!({ "emailIds": ids })),
-        )
-        .await?;
         Ok(())
     }
 
-    /// 删除邮件（普通文件夹：软删进回收站；回收站内：彻底删除）。
+    /// 将正常邮件软删进回收站（isDel: 0 → 2）。
     pub async fn delete(&self, ids: &[u64]) -> Result<(), ApiError> {
-        if ids.is_empty() {
-            return Ok(());
+        for chunk in ids.chunks(95) {
+            let joined = chunk
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            self.request(
+                Method::DELETE,
+                "/api/email/delete",
+                &[("emailIds".to_string(), joined)],
+                None,
+            )
+            .await?;
         }
-        let joined = ids
-            .iter()
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        self.request(
-            Method::DELETE,
-            "/api/email/delete",
-            &[("emailIds".to_string(), joined)],
-            None,
-        )
-        .await?;
         Ok(())
     }
 
-    /// 回收站内彻底删除。
+    /// 回收站内彻底删除（由服务端 syncDelete 设置决定是否物理删除记录）。
     pub async fn permanent_delete(&self, ids: &[u64]) -> Result<(), ApiError> {
         if ids.is_empty() {
             return Ok(());
         }
-        let joined = ids
-            .iter()
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        self.request(
-            Method::DELETE,
-            "/api/email/delete",
-            &[("emailIds".to_string(), joined)],
-            None,
-        )
-        .await?;
+        for chunk in ids.chunks(95) {
+            let joined = chunk
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            self.request(
+                Method::DELETE,
+                "/api/email/trashDelete",
+                &[("emailIds".to_string(), joined)],
+                None,
+            )
+            .await?;
+        }
         Ok(())
     }
 
     /// 从回收站恢复邮件。
     pub async fn restore(&self, ids: &[u64]) -> Result<(), ApiError> {
-        if ids.is_empty() {
-            return Ok(());
+        for chunk in ids.chunks(95) {
+            self.request(
+                Method::PUT,
+                "/api/email/restore",
+                &[],
+                Some(&json!({ "emailIds": chunk })),
+            )
+            .await?;
         }
+        Ok(())
+    }
+
+    // ---------- 自定义文件夹 ----------
+
+    pub async fn custom_folders(&self) -> Result<Vec<CustomFolder>, ApiError> {
+        let data = self.get("/api/folder/list", &[]).await?;
+        serde_json::from_value(data).map_err(|e| ApiError::new(500, e.to_string()))
+    }
+
+    pub async fn folder_add(&self, name: &str) -> Result<u64, ApiError> {
+        let data = self
+            .request(
+                Method::POST,
+                "/api/folder/add",
+                &[],
+                Some(&json!({ "name": name })),
+            )
+            .await?;
+        serde_json::from_value(data)
+            .map_err(|e| ApiError::new(500, format!("新建文件夹返回异常: {}", e)))
+    }
+
+    pub async fn folder_update(&self, folder_id: u64, name: &str) -> Result<(), ApiError> {
         self.request(
             Method::PUT,
-            "/api/email/restore",
+            "/api/folder/update",
             &[],
-            Some(&json!({ "emailIds": ids })),
+            Some(&json!({ "folderId": folder_id, "name": name })),
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn folder_delete(&self, folder_id: u64) -> Result<(), ApiError> {
+        self.request(
+            Method::DELETE,
+            "/api/folder/delete",
+            &[("folderId".to_string(), folder_id.to_string())],
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 移动正常邮件到自定义文件夹（folderId > 0）或移出回默认邮箱（folderId = 0）。
+    /// 上游单次最多 95 封，这里自动分批并汇总实际移动成功的 ID。
+    pub async fn move_emails(&self, ids: &[u64], folder_id: u64) -> Result<Vec<u64>, ApiError> {
+        let mut moved_all = Vec::new();
+        for chunk in ids.chunks(95) {
+            let data = self
+                .request(
+                    Method::PUT,
+                    "/api/email/move",
+                    &[],
+                    Some(&json!({ "emailIds": chunk, "folderId": folder_id })),
+                )
+                .await?;
+            let moved: Vec<u64> = serde_json::from_value(data)
+                .map_err(|e| ApiError::new(500, format!("移动邮件返回异常: {}", e)))?;
+            moved_all.extend(moved);
+        }
+        Ok(moved_all)
     }
 
     pub async fn star_add(&self, email_id: u64) -> Result<(), ApiError> {
@@ -635,6 +638,78 @@ impl ApiClient {
     }
 }
 
+fn email_list_params(q: &EmailQuery) -> Vec<(String, String)> {
+    if q.trash {
+        let mut p = vec![
+            ("folder".into(), "trash".into()),
+            ("emailId".into(), q.email_id.to_string()),
+            ("size".into(), q.size.clamp(1, 50).to_string()),
+            (
+                "searchType".into(),
+                q.search_type
+                    .clone()
+                    .unwrap_or_else(|| "subject".to_string()),
+            ),
+            ("text".into(), q.text.clone().unwrap_or_default()),
+            ("startDate".into(), q.start_date.clone().unwrap_or_default()),
+            ("endDate".into(), q.end_date.clone().unwrap_or_default()),
+        ];
+        if q.email_id > 0 {
+            if let Some(ct) = q.create_time.as_deref().filter(|s| !s.trim().is_empty()) {
+                p.push(("createTime".into(), ct.to_string()));
+            }
+        }
+        return p;
+    }
+
+    if let Some(fid) = q.folder_id.filter(|id| *id > 0) {
+        let mut p = vec![
+            ("folderId".into(), fid.to_string()),
+            ("size".into(), q.size.clamp(1, 50).to_string()),
+            ("timeSort".into(), q.time_sort.to_string()),
+        ];
+        append_list_filters(&mut p, q);
+        return p;
+    }
+
+    let mut p: Vec<(String, String)> = vec![
+        ("accountId".into(), q.account_id.unwrap_or(0).to_string()),
+        (
+            "allReceive".into(),
+            if q.account_id.is_some() {
+                "0".into()
+            } else {
+                "1".into()
+            },
+        ),
+        ("type".into(), q.kind.to_string()),
+        ("size".into(), q.size.clamp(1, 50).to_string()),
+        ("timeSort".into(), q.time_sort.to_string()),
+    ];
+    append_list_filters(&mut p, q);
+    p
+}
+
+fn append_list_filters(p: &mut Vec<(String, String)>, q: &EmailQuery) {
+    if q.email_id > 0 {
+        p.push(("emailId".into(), q.email_id.to_string()));
+    }
+    if let Some(t) = &q.text {
+        if !t.trim().is_empty() {
+            p.push(("text".into(), t.clone()));
+        }
+    }
+    if let Some(s) = &q.search_type {
+        p.push(("searchType".into(), s.clone()));
+    }
+    if let Some(s) = &q.start_date {
+        p.push(("startDate".into(), s.clone()));
+    }
+    if let Some(s) = &q.end_date {
+        p.push(("endDate".into(), s.clone()));
+    }
+}
+
 fn truncate(s: &str) -> String {
     s.chars().take(200).collect()
 }
@@ -642,6 +717,52 @@ fn truncate(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn email_query_params_align_with_current_backend() {
+        let trash = EmailQuery {
+            trash: true,
+            email_id: 42,
+            create_time: Some("2026-12-26 10:00:00".into()),
+            size: 80,
+            ..Default::default()
+        };
+        let p = email_list_params(&trash);
+        assert_eq!(param(&p, "folder"), Some("trash"));
+        assert_eq!(param(&p, "emailId"), Some("42"));
+        assert_eq!(param(&p, "createTime"), Some("2026-12-26 10:00:00"));
+        assert_eq!(param(&p, "size"), Some("50"));
+        assert_eq!(param(&p, "isDel"), None);
+
+        let custom = EmailQuery {
+            folder_id: Some(7),
+            account_id: Some(99),
+            kind: 1,
+            ..Default::default()
+        };
+        let p = email_list_params(&custom);
+        assert_eq!(param(&p, "folderId"), Some("7"));
+        assert_eq!(param(&p, "accountId"), None, "自定义文件夹不能按账号过滤");
+        assert_eq!(param(&p, "type"), None, "自定义文件夹跨收发件类型");
+
+        let normal = EmailQuery {
+            kind: 1,
+            account_id: Some(3),
+            ..Default::default()
+        };
+        let p = email_list_params(&normal);
+        assert_eq!(param(&p, "type"), Some("1"));
+        assert_eq!(param(&p, "accountId"), Some("3"));
+        assert_eq!(param(&p, "allReceive"), Some("0"));
+        assert_eq!(param(&p, "folderId"), None);
+    }
 
     #[test]
     fn error_transient_and_compact() {
