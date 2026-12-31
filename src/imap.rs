@@ -219,6 +219,7 @@ impl Session {
             "ID",
             "MOVE",
             "SPECIAL-USE",
+            "UIDPLUS",
         ];
         if self.tls.is_some() && !self.tls_active {
             v.push("STARTTLS");
@@ -572,7 +573,7 @@ impl Session {
             return Ok(());
         }
         if let Some(snap) = store.snapshot(key) {
-            let ids: Vec<u64> = snap.items.iter().map(|i| i.email_id).collect();
+            let ids: Vec<u64> = snap.items.iter().map(|i| i.imap_uid).collect();
             if ids.len() > self.known.len() && ids[..self.known.len()] == self.known[..] {
                 self.known = ids;
                 self.send(&format!("* {} EXISTS\r\n", self.known.len()))
@@ -603,12 +604,12 @@ impl Session {
         };
         self.selected = Some(folder);
         self.read_only = readonly;
-        self.known = snap.items.iter().map(|i| i.email_id).collect();
+        self.known = snap.items.iter().map(|i| i.imap_uid).collect();
         self.known_flags.clear();
         for it in &snap.items {
-            self.known_flags.insert(it.email_id, store.flags_for(it));
+            self.known_flags.insert(it.imap_uid, store.flags_for(it));
         }
-        let uidnext = self.known.last().copied().unwrap_or(0) + 1;
+        let uidnext = snap.uid_next;
         let uidvalidity = snap.uid_validity;
         let resp = format!(
             "* {} EXISTS\r\n\
@@ -660,14 +661,20 @@ impl Session {
             Ok(s) => (
                 s.items.len(),
                 s.items.iter().filter(|i| !store.is_seen(i)).count(),
-                s.items.last().map(|i| i.email_id + 1).unwrap_or(1),
+                s.uid_next,
                 s.uid_validity,
                 s.items.iter().map(|i| i.approx_size()).sum::<u64>(),
             ),
             Err(e) => {
                 warn!("STATUS {} 快照失败（{}），改轻量探测总数", folder.name, e);
                 match store.probe_total(folder.key).await {
-                    Ok(total) => (total as usize, 0, 1, 1, 0),
+                    Ok(total) => (
+                        total as usize,
+                        0,
+                        store.uid_next_for(folder.key),
+                        store.uid_validity(),
+                        0,
+                    ),
                     Err(e2) => return self.no(tag, &format!("Cannot open mailbox: {}", e2)).await,
                 }
             }
@@ -803,7 +810,7 @@ impl Session {
             Some(s) => s,
             None => return Ok(()),
         };
-        let new_uids: Vec<u64> = snap.items.iter().map(|i| i.email_id).collect();
+        let new_uids: Vec<u64> = snap.items.iter().map(|i| i.imap_uid).collect();
 
         let new_set: HashSet<u64> = new_uids.iter().copied().collect();
         let mut i = 0;
@@ -833,7 +840,7 @@ impl Session {
         }
 
         for it in &snap.items {
-            let seq = match self.known.binary_search(&it.email_id) {
+            let seq = match self.known.binary_search(&it.imap_uid) {
                 Ok(idx) => idx + 1,
                 Err(_) => continue,
             };
@@ -841,14 +848,14 @@ impl Session {
             let cur_s = cur.join(" ");
             let old_s = self
                 .known_flags
-                .get(&it.email_id)
+                .get(&it.imap_uid)
                 .map(|v| v.join(" "))
                 .unwrap_or_default();
             if old_s != cur_s {
-                self.known_flags.insert(it.email_id, cur);
+                self.known_flags.insert(it.imap_uid, cur);
                 self.send(&format!(
                     "* {} FETCH (UID {} FLAGS ({}))\r\n",
-                    seq, it.email_id, cur_s
+                    seq, it.imap_uid, cur_s
                 ))
                 .await?;
             }
@@ -929,7 +936,7 @@ impl Session {
         if need_full_item {
             let mut want: Vec<EmailItem> = Vec::new();
             for (_, uid) in &entries {
-                if let Ok(idx) = snap.items.binary_search_by_key(uid, |i| i.email_id) {
+                if let Ok(idx) = snap.items.binary_search_by_key(uid, |i| i.imap_uid) {
                     let it = &snap.items[idx];
                     if it.partial {
                         want.push(it.clone());
@@ -942,12 +949,12 @@ impl Session {
         }
 
         for (seq, uid) in entries {
-            let item = match snap.items.binary_search_by_key(&uid, |i| i.email_id) {
+            let item = match snap.items.binary_search_by_key(&uid, |i| i.imap_uid) {
                 Ok(idx) => snap.items[idx].clone(),
                 Err(_) => continue,
             };
             if mark_seen {
-                let _ = store.set_seen(&[uid]).await;
+                let _ = store.set_seen(&[item.email_id]).await;
             }
             let full_item: Option<Arc<EmailItem>> = if need_full_item {
                 match store.full_item(&item).await {
@@ -1088,18 +1095,6 @@ impl Session {
                 .no(tag, "[UNSUPPORTED] cloud-mail does not support \\Answered")
                 .await;
         }
-        let has_seen = requested.iter().any(|f| f == "\\SEEN");
-        let clears_seen = match op.as_str() {
-            "-FLAGS" => has_seen,
-            "FLAGS" => !has_seen,
-            _ => false,
-        };
-        if clears_seen {
-            return self
-                .no(tag, "[UNSUPPORTED] cloud-mail cannot mark messages unread")
-                .await;
-        }
-
         let entries = match self.resolve_set(&set, uid_mode) {
             Some(e) => e,
             None => return self.bad(tag, "Invalid sequence set").await,
@@ -1117,14 +1112,14 @@ impl Session {
         let want = |f: &str| requested.iter().any(|r| r.eq_ignore_ascii_case(f));
 
         for (seq, uid) in entries {
-            let item = match snap.items.binary_search_by_key(&uid, |i| i.email_id) {
+            let item = match snap.items.binary_search_by_key(&uid, |i| i.imap_uid) {
                 Ok(idx) => snap.items[idx].clone(),
                 Err(_) => continue,
             };
             let cur = store.flags_for(&item);
             let cur_seen = has_flag(&cur, "\\Seen");
             let cur_flagged = has_flag(&cur, "\\Flagged");
-            let cur_deleted = store.is_deleted(uid);
+            let cur_deleted = store.is_deleted(item.email_id);
 
             let (new_seen, new_flagged, new_deleted) = match op.as_str() {
                 "FLAGS" => (want("\\SEEN"), want("\\FLAGGED"), want("\\DELETED")),
@@ -1140,14 +1135,18 @@ impl Session {
                 ),
             };
 
-            if new_seen && !cur_seen {
-                let _ = store.set_seen(&[uid]).await;
+            if new_seen != cur_seen {
+                if new_seen {
+                    let _ = store.set_seen(&[item.email_id]).await;
+                } else {
+                    let _ = store.set_unseen(&[item.email_id]).await;
+                }
             }
             if new_flagged != cur_flagged {
-                let _ = store.set_flagged(uid, new_flagged).await;
+                let _ = store.set_flagged(item.email_id, new_flagged).await;
             }
             if new_deleted != cur_deleted {
-                store.set_deleted(&[uid], new_deleted);
+                store.set_deleted(&[item.email_id], new_deleted);
             }
 
             let mut flags: Vec<String> = Vec::new();
@@ -1205,21 +1204,41 @@ impl Session {
             None => return self.ok(tag, "SEARCH completed").await,
         };
 
+        // 列表摘要缺少 messageId / 正文；涉及头部或正文检索时先并发补齐完整记录（带缓存）。
+        let need_full_search = keys.iter().any(search_needs_full);
+        let mut full_map: HashMap<u64, Arc<EmailItem>> = HashMap::new();
+        if need_full_search {
+            let partials: Vec<EmailItem> =
+                snap.items.iter().filter(|i| i.partial).cloned().collect();
+            if !partials.is_empty() {
+                store.prefetch_full(&partials).await;
+            }
+            for it in &snap.items {
+                if let Ok(f) = store.full_item(it).await {
+                    full_map.insert(it.imap_uid, f);
+                }
+            }
+        }
+
         let seq_max = snap.items.len() as u64;
-        let uid_max = snap.items.last().map(|i| i.email_id).unwrap_or(0);
+        let uid_max = snap.items.last().map(|i| i.imap_uid).unwrap_or(0);
         let mut hits: Vec<u64> = Vec::new();
         for (idx, item) in snap.items.iter().enumerate() {
+            let eff_item = full_map
+                .get(&item.imap_uid)
+                .map(|a| a.as_ref())
+                .unwrap_or(item);
             let ctx = SearchCtx {
                 seq: (idx + 1) as u64,
-                uid: item.email_id,
-                item,
+                uid: item.imap_uid,
+                item: eff_item,
                 store: &store,
                 seq_max,
                 uid_max,
             };
             if keys.iter().all(|k| eval_search(k, &ctx)) {
                 hits.push(if uid_mode {
-                    item.email_id
+                    item.imap_uid
                 } else {
                     (idx + 1) as u64
                 });
@@ -1275,30 +1294,31 @@ impl Session {
             _ => self.known.iter().copied().collect(),
         };
 
-        let ids: Vec<u64> = snap
+        let targets: Vec<(u64, u64)> = snap
             .items
             .iter()
-            .filter(|i| store.is_deleted(i.email_id) && filter.contains(&i.email_id))
-            .map(|i| i.email_id)
+            .filter(|i| store.is_deleted(i.email_id) && filter.contains(&i.imap_uid))
+            .map(|i| (i.email_id, i.imap_uid))
             .collect();
-        if ids.is_empty() {
+        if targets.is_empty() {
             return self.ok(tag, "EXPUNGE completed").await;
         }
 
+        let api_ids: Vec<u64> = targets.iter().map(|(eid, _)| *eid).collect();
         let in_trash = self.selected.as_ref().map(|f| f.key.trash).unwrap_or(false);
 
         let result = if in_trash {
-            store.api.permanent_delete(&ids).await
+            store.api.permanent_delete(&api_ids).await
         } else {
-            store.api.delete(&ids).await
+            store.api.delete(&api_ids).await
         };
 
         if let Err(e) = result {
             return self.no(tag, &format!("Delete failed: {}", e)).await;
         }
-        store.after_folder_change(key, &ids).await;
+        store.after_folder_change(key, &api_ids).await;
 
-        let set: HashSet<u64> = ids.into_iter().collect();
+        let set: HashSet<u64> = targets.into_iter().map(|(_, uid)| uid).collect();
         let mut i = 0;
         while i < self.known.len() {
             let uid = self.known[i];
@@ -1502,7 +1522,6 @@ impl Session {
             Some(e) => e,
             None => return self.bad(tag, "Invalid sequence set").await,
         };
-        let ids: Vec<u64> = entries.iter().map(|(_, uid)| *uid).collect();
 
         // cloud-mail 没有复制接口；绝不能像旧逻辑那样在 COPY 时修改或删除源邮件。
         if !is_move {
@@ -1513,25 +1532,43 @@ impl Session {
                 )
                 .await;
         }
-        if ids.is_empty() || source.key == dest.key {
+        if entries.is_empty() || source.key == dest.key {
             return self.ok(tag, "MOVE completed").await;
         }
 
-        // 返回 (离开源文件夹的 UID, 是否全部到达目的地)。发件/收件类型与账号由上游保留。
+        let src_snap = match store.snapshot(source.key) {
+            Some(s) => s,
+            None => return self.no(tag, "Source mailbox snapshot is unavailable").await,
+        };
+        let mut by_uid: HashMap<u64, u64> = HashMap::with_capacity(src_snap.items.len());
+        for it in &src_snap.items {
+            by_uid.insert(it.imap_uid, it.email_id);
+        }
+        // (源文件夹 IMAP UID, 上游 email_id) 按源 IMAP UID 升序。
+        let requested: Vec<(u64, u64)> = entries
+            .into_iter()
+            .filter_map(|(_, uid)| by_uid.get(&uid).map(|eid| (uid, *eid)))
+            .collect();
+        if requested.is_empty() {
+            return self.ok(tag, "MOVE completed").await;
+        }
+        let email_ids: Vec<u64> = requested.iter().map(|(_, eid)| *eid).collect();
+
+        // 返回 (离开源文件夹的 email_id, 是否全部到达目的地)。发件/收件类型与账号由上游保留。
         let outcome: Result<(Vec<u64>, bool), crate::api::ApiError> = async {
             if dest.key.trash {
-                store.api.delete(&ids).await?;
-                Ok((ids.clone(), true))
+                store.api.delete(&email_ids).await?;
+                Ok((email_ids.clone(), true))
             } else if source.key.trash {
                 // 恢复回到原 isDel=0 位置，再按目标规范化一次（避免原自定义文件夹拦截恢复目标）。
-                store.api.restore(&ids).await?;
+                store.api.restore(&email_ids).await?;
                 let target_folder_id = dest.key.folder_id.unwrap_or(0);
-                let moved = store.api.move_emails(&ids, target_folder_id).await?;
-                let all_ok = moved.len() == ids.len();
-                Ok((ids.clone(), all_ok))
+                let moved = store.api.move_emails(&email_ids, target_folder_id).await?;
+                let all_ok = moved.len() == email_ids.len();
+                Ok((email_ids.clone(), all_ok))
             } else if let Some(fid) = dest.key.folder_id {
-                let moved = store.api.move_emails(&ids, fid).await?;
-                let all_ok = moved.len() == ids.len();
+                let moved = store.api.move_emails(&email_ids, fid).await?;
+                let all_ok = moved.len() == email_ids.len();
                 Ok((moved, all_ok))
             } else {
                 if source.key.folder_id.is_none() {
@@ -1540,8 +1577,8 @@ impl Session {
                         "Default mailbox to default mailbox MOVE is unsupported (message type/account is immutable)",
                     ));
                 }
-                let moved = store.api.move_emails(&ids, 0).await?;
-                let all_ok = moved.len() == ids.len();
+                let moved = store.api.move_emails(&email_ids, 0).await?;
+                let all_ok = moved.len() == email_ids.len();
                 Ok((moved, all_ok))
             }
         }
@@ -1553,11 +1590,56 @@ impl Session {
                     .after_folder_change(source.key, &removed_from_source)
                     .await;
                 self.sync_view().await?;
-                if all_ok {
-                    self.ok(tag, "MOVE completed").await
-                } else {
-                    self.no(tag, "Only some messages could be moved").await
+
+                // 为支持 UIDPLUS 的客户端生成 RFC 4315 COPYUID：位置一一对应源/目标 IMAP UID。
+                let removed_set: HashSet<u64> = removed_from_source.iter().copied().collect();
+                let mut dest_snap = store.snapshot(dest.key);
+                let need_more = |snap: &Option<Arc<crate::store::Snapshot>>| match snap {
+                    Some(s) => {
+                        let have: HashSet<u64> = s.items.iter().map(|i| i.email_id).collect();
+                        removed_set.iter().any(|id| !have.contains(id))
+                    }
+                    None => !removed_set.is_empty(),
+                };
+                if need_more(&dest_snap) {
+                    let _ = store.refresh_mailbox(dest.key, false).await;
+                    dest_snap = store.snapshot(dest.key);
                 }
+                let mut dst_by_email: HashMap<u64, u64> = HashMap::new();
+                if let Some(s) = dest_snap {
+                    for it in &s.items {
+                        dst_by_email.insert(it.email_id, it.imap_uid);
+                    }
+                }
+                let mut pairs: Vec<(u64, u64)> = requested
+                    .iter()
+                    .filter(|(_, eid)| removed_set.contains(eid))
+                    .filter_map(|(src_uid, eid)| dst_by_email.get(eid).map(|d| (*src_uid, *d)))
+                    .collect();
+                pairs.sort_by_key(|(src, _)| *src);
+
+                if all_ok && !pairs.is_empty() {
+                    let src_list = pairs
+                        .iter()
+                        .map(|(s, _)| s.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let dst_list = pairs
+                        .iter()
+                        .map(|(_, d)| d.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    return self
+                        .send(&format!(
+                            "{} OK [COPYUID {} {} {}] MOVE completed\r\n",
+                            tag,
+                            store.uid_validity(),
+                            src_list,
+                            dst_list
+                        ))
+                        .await;
+                }
+                self.ok(tag, "MOVE completed").await
             }
             Err(e) => {
                 // 恢复成功后第二次移动若失败，源文件夹快照也可能变化，强制从服务端对齐。
@@ -2027,6 +2109,19 @@ struct SearchCtx<'a> {
     uid_max: u64,
 }
 
+fn search_needs_full(k: &SearchKey) -> bool {
+    match k {
+        SearchKey::Header(..)
+        | SearchKey::RawHeader(..)
+        | SearchKey::Body(..)
+        | SearchKey::Text(..) => true,
+        SearchKey::Not(inner) => search_needs_full(inner),
+        SearchKey::Or(a, b) => search_needs_full(a) || search_needs_full(b),
+        SearchKey::And(list) => list.iter().any(search_needs_full),
+        _ => false,
+    }
+}
+
 fn eval_search(k: &SearchKey, c: &SearchCtx) -> bool {
     match k {
         SearchKey::All => true,
@@ -2036,28 +2131,34 @@ fn eval_search(k: &SearchKey, c: &SearchCtx) -> bool {
         }
         SearchKey::Flagged(v) => has_flag(&c.store.flags_for(c.item), "\\Flagged") == *v,
         SearchKey::Answered(v) => has_flag(&c.store.flags_for(c.item), "\\Answered") == *v,
-        SearchKey::Deleted(v) => c.store.is_deleted(c.uid) == *v,
+        SearchKey::Deleted(v) => c.store.is_deleted(c.item.email_id) == *v,
         SearchKey::Draft(v) => !*v,
         SearchKey::Recent => false,
         SearchKey::New => false,
         SearchKey::Old => true,
-        SearchKey::Header(name, value) => header_text(c.item, name)
+        SearchKey::Header(name, value) => header_text(c.item, name, &c.store.cfg.bridge_domain)
             .to_ascii_lowercase()
             .contains(&value.to_ascii_lowercase()),
-        SearchKey::RawHeader(name, value) => header_text(c.item, name)
+        SearchKey::RawHeader(name, value) => header_text(c.item, name, &c.store.cfg.bridge_domain)
             .to_ascii_lowercase()
             .contains(&value.to_ascii_lowercase()),
         SearchKey::Body(v) => {
-            let hay = format!("{}\n{}", c.item.text, c.item.content).to_ascii_lowercase();
+            let hay = format!(
+                "{}\n{}\n{}\n{}",
+                c.item.text, c.item.content, c.item.summary, c.item.list_text
+            )
+            .to_ascii_lowercase();
             hay.contains(&v.to_ascii_lowercase())
         }
         SearchKey::Text(v) => {
             let hay = format!(
-                "{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}\n{}",
                 c.item.subject,
                 c.item.text,
                 c.item.content,
-                header_text(c.item, "FROM")
+                c.item.summary,
+                c.item.list_text,
+                header_text(c.item, "FROM", &c.store.cfg.bridge_domain)
             )
             .to_ascii_lowercase();
             hay.contains(&v.to_ascii_lowercase())
@@ -2091,7 +2192,7 @@ fn eval_search(k: &SearchKey, c: &SearchCtx) -> bool {
     }
 }
 
-fn header_text(item: &EmailItem, name: &str) -> String {
+fn header_text(item: &EmailItem, name: &str, bridge_domain: &str) -> String {
     let n = name.to_ascii_uppercase();
     let join = |v: Vec<crate::model::Addr>| {
         v.into_iter()
@@ -2105,7 +2206,8 @@ fn header_text(item: &EmailItem, name: &str) -> String {
         "CC" => join(item.cc_addrs()),
         "BCC" => join(item.bcc_addrs()),
         "SUBJECT" => item.subject.clone(),
-        "MESSAGE-ID" => item.message_id.clone(),
+        "MESSAGE-ID" => item.message_id_header(bridge_domain),
+        "IN-REPLY-TO" => item.in_reply_to.clone(),
         _ => String::new(),
     }
 }

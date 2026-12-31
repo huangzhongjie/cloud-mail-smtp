@@ -172,11 +172,12 @@ def test_imap_multi():
     # 各文件夹的邮件数
     s = select(c, "a4", "INBOX")
     check(exists_count(s) == 3, f"INBOX（聚合）3 封: {exists_count(s)}")
-    check(b"READ-WRITE" in s and b"UIDVALIDITY 1" in s, "SELECT 返回 UIDVALIDITY / READ-WRITE")
+    check(b"READ-WRITE" in s and b"UIDVALIDITY " in s, "SELECT 返回 UIDVALIDITY / READ-WRITE")
 
     check(exists_count(select(c, "a5", "admin@example.com")) == 2, "admin@example.com 有 2 封")
     check(exists_count(select(c, "a6", "Sent:admin@example.com")) == 1, "Sent:admin@example.com 有 1 封")
-    c.send("a6b UID FETCH 3 (FLAGS)")
+    ms = msgid_to_uid(c, "a6bm")
+    c.send(f"a6b UID FETCH {ms['sent3@example.com']} (FLAGS)")
     check(
         b"\\Seen" in b"\n".join(c.read_until_tag("a6b")),
         "已发送邮件（cloud-mail 里 unread 默认 0）在 IMAP 中视为 \\Seen",
@@ -189,9 +190,10 @@ def test_imap_multi():
     # 摘要（full=0）快照被 ENVELOPE 渲染后，不能污染头/BODYSTRUCTURE/大小缓存：
     # 否则之后补齐的完整记录仍会拿到 text/plain 的残缺渲染，客户端 header 与 body 不一致。
     select(c, "a9a", "INBOX")
-    c.send("a9b UID FETCH 1 (ENVELOPE)")
+    ma = msgid_to_uid(c, "a9am")
+    c.send(f"a9b UID FETCH {ma['msg1@ext.com']} (ENVELOPE)")
     check(b"ENVELOPE (" in b"\n".join(c.read_until_tag("a9b")), "摘要快照可取 ENVELOPE")
-    c.send("a9c UID FETCH 1 (RFC822.HEADER BODYSTRUCTURE RFC822.SIZE)")
+    c.send(f"a9c UID FETCH {ma['msg1@ext.com']} (RFC822.HEADER BODYSTRUCTURE RFC822.SIZE)")
     raw9c = b"\n".join(c.read_until_tag("a9c"))
     check(
         b'boundary="=_cm_1_alt"' in raw9c,
@@ -200,7 +202,7 @@ def test_imap_multi():
     check(b'"HTML"' in raw9c, "完整记录的 BODYSTRUCTURE 仍含 text/html 分区")
     m = re.search(rb"RFC822\.SIZE (\d+)", raw9c)
     declared = int(m.group(1)) if m else -1
-    c.send("a9d UID FETCH 1 BODY.PEEK[]")
+    c.send(f"a9d UID FETCH {ma['msg1@ext.com']} BODY.PEEK[]")
     raw9d = b"\n".join(c.read_until_tag("a9d"))
     m2 = re.search(rb"BODY\[\] \{(\d+)\}", raw9d)
     actual = int(m2.group(1)) if m2 else -2
@@ -209,73 +211,83 @@ def test_imap_multi():
         f"RFC822.SIZE 与实际 BODY[] 一致: {declared} vs {actual}",
     )
 
-    # 回到聚合 INBOX，做标准 IMAP 操作
+    # 回到聚合 INBOX，做标准 IMAP 操作（IMAP UID 为文件夹内独立分配的单调 UID，不等于上游 email_id）
     select(c, "a10", "INBOX")
+    m = msgid_to_uid(c, "a10m")
+    u1, u2, u4 = m["msg1@ext.com"], m["msg2@ext.com"], m["msg4@ext.com"]
+    check(len({u1, u2, u4}) == 3, "不同邮件在聚合 INBOX 内映射到不同 IMAP UID")
+
     c.send("a11 UID FETCH 1:* (FLAGS UID RFC822.SIZE ENVELOPE BODYSTRUCTURE)")
     lines = c.read_until_tag("a11")
     joined = b"\n".join(lines)
-    check(b"UID 1" in joined and b"UID 2" in joined and b"UID 4" in joined, "聚合 INBOX 含 UID 1,2,4")
+    check(all(f"UID {u}".encode() in joined for u in (u1, u2, u4)), "聚合 INBOX 返回全部映射 UID")
     check(b"ENVELOPE (" in joined and b"BODYSTRUCTURE" in joined, "含 ENVELOPE / BODYSTRUCTURE")
 
-    c.send("a12 UID FETCH 1 (BODY[])")
+    c.send(f"a12 UID FETCH {u1} (BODY[])")
     joined = b"\n".join(c.read_until_tag("a12"))
     check(b"hi there" in joined, "BODY[] 含正文")
 
-    c.send("a13 UID FETCH 2 (BODY.PEEK[])")
+    c.send(f"a13 UID FETCH {u2} (BODY.PEEK[])")
     joined = b"\n".join(c.read_until_tag("a13"))
     check(b"report.txt" in joined and b"cmVwb3J0IGJvZHkK" in joined, "附件 BODY[] 正常")
 
     # 数字 section（客户端常只抓正文分片）
-    c.send("a13a UID FETCH 2 (BODY.PEEK[1.1])")
+    c.send(f"a13a UID FETCH {u2} (BODY.PEEK[1.1])")
     joined = b"\n".join(c.read_until_tag("a13a"))
     check(b"BODY[1.1]" in joined and b"see attached" in joined, "BODY[1.1] 取到 text/plain 正文")
-    c.send("a13b UID FETCH 2 (BODY.PEEK[2.MIME])")
+    c.send(f"a13b UID FETCH {u2} (BODY.PEEK[2.MIME])")
     joined = b"\n".join(c.read_until_tag("a13b"))
     check(b"Content-Disposition: attachment" in joined, "BODY[2.MIME] 取到附件 MIME 头")
-    c.send("a13c UID FETCH 1 (BODY.PEEK[1])")
+    c.send(f"a13c UID FETCH {u1} (BODY.PEEK[1])")
     joined = b"\n".join(c.read_until_tag("a13c"))
     check(b"hi there" in joined, "非 multipart 消息的 BODY[1] 即正文")
 
-    c.send("a14 UID FETCH 2 (BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)]<0.1000>)")
+    c.send(f"a14 UID FETCH {u2} (BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)]<0.1000>)")
     joined = b"\n".join(c.read_until_tag("a14"))
     check(b"Subject: Report attached" in joined and b"Date:" not in joined, "HEADER.FIELDS 过滤正常")
 
     c.send('a15 UID SEARCH SUBJECT "Hello"')
-    check(c.read_until_tag("a15")[0] == b"* SEARCH 1", "UID SEARCH SUBJECT 命中 1")
+    check(c.read_until_tag("a15")[0] == f"* SEARCH {u1}".encode(), "UID SEARCH SUBJECT 命中目标邮件")
 
     c.send("a16 UID SEARCH UNSEEN")
-    check(c.read_until_tag("a16")[0] == b"* SEARCH 2 4", "UID SEARCH UNSEEN 命中 2 4")
+    check(c.read_until_tag("a16")[0] == f"* SEARCH {uids_str([u2, u4])}".encode(), "UID SEARCH UNSEEN 命中未读邮件")
 
     # 标记已读 / 星标
-    c.send("a17 UID STORE 2 +FLAGS (\\Seen)")
+    c.send(f"a17 UID STORE {u2} +FLAGS (\\Seen)")
     check(b"\\Seen" in b"\n".join(c.read_until_tag("a17")), "STORE +FLAGS \\Seen")
     st = mock_state()
     check({e["emailId"]: e for e in st["emails"]}[2]["unread"] == 1, "已读写回 cloud-mail")
 
-    c.send("a18 UID STORE 2 +FLAGS (\\Flagged)")
+    c.send(f"a18 UID STORE {u2} +FLAGS (\\Flagged)")
     check(b"\\Flagged" in b"\n".join(c.read_until_tag("a18")), "STORE +FLAGS \\Flagged")
     check(2 in mock_state()["stars"], "星标写回 cloud-mail")
 
-    c.send("a19 UID FETCH 2 (FLAGS)")
+    c.send(f"a19 UID FETCH {u2} (FLAGS)")
     joined = b"\n".join(c.read_until_tag("a19"))
     check(b"\\Seen" in joined and b"\\Flagged" in joined, "FLAGS 含 \\Seen \\Flagged")
 
-    # cloud-mail 不具备的能力：标记未读 / \Answered 直接回 NO
-    c.send("a19a UID STORE 2 -FLAGS (\\Seen)")
-    check(b"a19a NO" in c.read_until_tag("a19a")[-1], "清除 \\Seen 被拒绝")
-    c.send("a19b UID STORE 2 +FLAGS (\\Answered)")
+    # 标记未读通过 /api/email/read unread=0 写回上游；\Answered 不支持仍回 NO
+    c.send(f"a19a UID STORE {u2} -FLAGS (\\Seen)")
+    check(b"a19a OK" in c.read_until_tag("a19a")[-1], "清除 \\Seen 标记未读返回 OK")
+    check({e["emailId"]: e for e in mock_state()["emails"]}[2]["unread"] == 0, "未读状态已写回 cloud-mail unread=0")
+    c.send("a19a2 UID SEARCH UNSEEN")
+    check(u2 in [int(x) for x in c.read_until_tag("a19a2")[0].split()[2:]], "UID SEARCH UNSEEN 能找到刚标未读的邮件")
+    c.send(f"a19a3 UID STORE {u2} +FLAGS (\\Seen)")
+    check(b"a19a3 OK" in c.read_until_tag("a19a3")[-1], "恢复标记已读 OK")
+    check({e["emailId"]: e for e in mock_state()["emails"]}[2]["unread"] == 1, "已读恢复写回 cloud-mail unread=1")
+    c.send(f"a19b UID STORE {u2} +FLAGS (\\Answered)")
     check(b"a19b NO" in c.read_until_tag("a19b")[-1], "\\Answered 被拒绝")
-    c.send("a19c UID FETCH 2 (FLAGS)")
+    c.send(f"a19c UID FETCH {u2} (FLAGS)")
     joined = b"\n".join(c.read_until_tag("a19c"))
     check(
         b"\\Seen" in joined and b"\\Flagged" in joined and b"\\Answered" not in joined,
-        "被拒绝的 STORE 未改变 FLAGS",
+        "被拒绝的 \\Answered STORE 未改变 FLAGS",
     )
 
     # 删除 + EXPUNGE（删除别名邮箱的邮件 4，验证跨文件夹同步）
-    c.send("a20 UID STORE 4 +FLAGS (\\Deleted)")
+    c.send(f"a20 UID STORE {u4} +FLAGS (\\Deleted)")
     check(b"\\Deleted" in b"\n".join(c.read_until_tag("a20")), "标记 \\Deleted")
-    c.send("a21 UID EXPUNGE 4")
+    c.send(f"a21 UID EXPUNGE {u4}")
     joined = b"\n".join(c.read_until_tag("a21"))
     check(b"EXPUNGE" in joined, "UID EXPUNGE 返回 EXPUNGE")
     st = mock_state()
@@ -284,25 +296,27 @@ def test_imap_multi():
 
     c.send("a23 STATUS INBOX (MESSAGES UNSEEN UIDNEXT UIDVALIDITY)")
     joined = b"\n".join(c.read_until_tag("a23"))
-    check(b"MESSAGES 2" in joined and b"UIDNEXT 3" in joined, f"STATUS 正确: {joined[-70:]!r}")
+    m_next = re.search(rb"UIDNEXT (\d+)", joined)
+    check(b"MESSAGES 2" in joined and m_next and int(m_next.group(1)) >= 4, f"STATUS 正确且 UIDNEXT 单调不减: {joined[-80:]!r}")
 
     # Geary 风格：UID FETCH 未显式请求 UID 时，响应必须隐含返回 UID（RFC 3501 §6.4.8）
     select(c, "a23pre", "INBOX")
-    c.send("a23a UID FETCH 1:2 (ENVELOPE)")
+    lo, hi = min(u1, u2), max(u1, u2)
+    c.send(f"a23a UID FETCH {lo}:{hi} (ENVELOPE)")
     joined = b"\n".join(c.read_until_tag("a23a"))
     check(
-        b"UID 1" in joined and b"UID 2" in joined and b"ENVELOPE (" in joined,
+        f"UID {u1}".encode() in joined and f"UID {u2}".encode() in joined and b"ENVELOPE (" in joined,
         f"UID FETCH 响应隐含 UID: {joined[:120]!r}",
     )
-    c.send("a23b UID FETCH 1 BODY.PEEK[1]<0.256>")
+    c.send(f"a23b UID FETCH {u1} BODY.PEEK[1]<0.256>")
     joined = b"\n".join(c.read_until_tag("a23b"))
-    check(b"UID 1" in joined and b"BODY[1]<0>" in joined, "UID FETCH body 片段也带 UID")
+    check(f"UID {u1}".encode() in joined and b"BODY[1]<0>" in joined, "UID FETCH body 片段也带 UID")
 
     # Geary 风格 UID SEARCH：`UID SEARCH UID <range>`
     c.send("a23c UID SEARCH UID 1:*")
-    check(c.read_until_tag("a23c")[0] == b"* SEARCH 1 2", "UID SEARCH UID 1:* 命中 1 2")
-    c.send("a23d UID SEARCH UID 2:*")
-    check(c.read_until_tag("a23d")[0] == b"* SEARCH 2", "UID SEARCH UID 2:* 命中 2")
+    check(c.read_until_tag("a23c")[0] == f"* SEARCH {uids_str([u1, u2])}".encode(), "UID SEARCH UID 1:* 命中现存 UID")
+    c.send(f"a23d UID SEARCH UID {u2}:*")
+    check(c.read_until_tag("a23d")[0] == f"* SEARCH {u2}".encode(), "UID SEARCH UID 下界过滤")
 
     # 省略括号的 STATUS（少数客户端）与回显客户端给的邮箱名大小写
     c.send('a23e STATUS "inbox" MESSAGES UNSEEN')
@@ -376,6 +390,23 @@ def uid_fetch_uids(c, tag):
     return uids
 
 
+def msgid_to_uid(c, tag):
+    """返回 {Message-ID(不含尖括号): 当前文件夹 IMAP UID}。"""
+    c.send(f"{tag} UID FETCH 1:* (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+    lines = c.read_until_tag(tag)
+    out = {}
+    for chunk in lines:
+        mu = re.search(rb"\bUID (\d+)", chunk)
+        mi = re.search(rb"Message-ID:\s*<([^>]+)>", chunk, re.I)
+        if mu and mi:
+            out[mi.group(1).decode()] = int(mu.group(1))
+    return out
+
+
+def uids_str(vals):
+    return " ".join(str(v) for v in sorted(vals))
+
+
 def test_trash_and_custom_folders():
     print("== 回收站与自定义文件夹 ==")
     c, ok, _ = imap_login(tag="t0")
@@ -401,7 +432,8 @@ def test_trash_and_custom_folders():
     # 移动普通邮件到中文自定义文件夹：跨账号/跨收发件都走 folderId，不带账号/type 过滤。
     select(c, "a5", "INBOX")
     check(exists_count(select(c, "a5", "INBOX")) == 2, "进入测试前聚合 INBOX 为 2 封（邮件4已在回收站）")
-    c.send(f'a6 UID MOVE 2 "{folder_enc}"')
+    m_in = msgid_to_uid(c, "a5m")
+    c.send(f'a6 UID MOVE {m_in["msg2@ext.com"]} "{folder_enc}"')
     lines = c.read_until_tag("a6")
     check(b"a6 OK" in lines[-1], "MOVE INBOX 邮件到自定义文件夹成功")
     st = mock_state()
@@ -411,35 +443,40 @@ def test_trash_and_custom_folders():
     check(select(c, "a7", folder_enc) != b"" and exists_count(select(c, "a7", folder_enc)) == 1, "SELECT 自定义文件夹可见邮件2")
 
     # COPY 上游不支持，必须无副作用地拒绝。
-    c.send(f'a8 UID COPY 2 "INBOX"')
+    m_box = msgid_to_uid(c, "a7m")
+    c.send(f'a8 UID COPY {m_box["msg2@ext.com"]} "INBOX"')
     lines = c.read_until_tag("a8")
     check(b"a8 NO" in lines[-1], "COPY 明确返回 NO 而非伪装成删除/移动")
     check(any(e["emailId"] == 2 and e["folderId"] == fid for e in mock_state()["emails"]), "COPY 失败后邮件未丢")
 
     # 把发件箱邮件3也移入同一自定义文件夹，验证跨收发件列表。
     select(c, "a9", "Sent")
-    c.send(f'a10 UID MOVE 3 "{folder_enc}"')
+    m_sent = msgid_to_uid(c, "a9m")
+    c.send(f'a10 UID MOVE {m_sent["sent3@example.com"]} "{folder_enc}"')
     check(b"a10 OK" in c.read_until_tag("a10")[-1], "发件箱邮件可移入自定义文件夹")
     check(exists_count(select(c, "a11", folder_enc)) == 2, "自定义文件夹同时含收件和发件")
 
     # 自定义文件夹移出回默认邮箱（folderId=0，类型/账号保持不变）。
     select(c, "a12", folder_enc)
-    c.send('a13 UID MOVE 3 Sent')
+    m_box2 = msgid_to_uid(c, "a12m")
+    c.send(f'a13 UID MOVE {m_box2["sent3@example.com"]} Sent')
     check(b"a13 OK" in c.read_until_tag("a13")[-1], "自定义文件夹邮件移回默认邮箱")
     check(exists_count(select(c, "a14", "Sent")) == 1, "邮件3回到 Sent")
 
     # 普通邮件 MOVE 到回收站：走软删除 isDel=2，而非直接物理删除。
     select(c, "a15", "INBOX")
-    c.send('a16 UID MOVE 1 Trash')
+    m_in2 = msgid_to_uid(c, "a15m")
+    c.send(f'a16 UID MOVE {m_in2["msg1@ext.com"]} Trash')
     lines = c.read_until_tag("a16")
     check(b"a16 OK" in lines[-1] and any(b"EXPUNGE" in l for l in lines), "MOVE 到 Trash 从源邮箱 EXPUNGE")
     emap = {e["emailId"]: e for e in mock_state()["emails"]}
     check(emap[1]["isDel"] == 2, "普通 MOVE 到 Trash 后 isDel=2 而非物理删除")
     trash_sel = select(c, "a17", "Trash")
-    check(1 in uid_fetch_uids(c, "a17u") and exists_count(trash_sel) >= 2, "Trash 可见邮件1与原回收站邮件4")
+    m_tr = msgid_to_uid(c, "a17m")
+    check("msg1@ext.com" in m_tr and "msg4@ext.com" in m_tr and exists_count(trash_sel) >= 2, "Trash 可见邮件1与原回收站邮件4")
 
     # 回收站邮件直接 MOVE 到自定义文件夹：先 restore，再 move 到目标 folderId。
-    c.send(f'a18 UID MOVE 1 "{folder_enc}"')
+    c.send(f'a18 UID MOVE {m_tr["msg1@ext.com"]} "{folder_enc}"')
     check(b"a18 OK" in c.read_until_tag("a18")[-1], "回收站邮件 MOVE 到自定义文件夹")
     st = mock_state()
     check(st["restored"] and 1 in st["restored"][-1], "调用了 /api/email/restore")
@@ -447,20 +484,23 @@ def test_trash_and_custom_folders():
     check(emap[1]["isDel"] == 0 and emap[1]["folderId"] == fid, "邮件1已恢复并位于目标自定义文件夹")
 
     # 回收站邮件 MOVE 回默认邮箱：恢复到 folderId=0 的原始默认邮箱。
-    c.send('a19 UID MOVE 4 INBOX')
+    c.send(f'a19 UID MOVE {m_tr["msg4@ext.com"]} INBOX')
     check(b"a19 OK" in c.read_until_tag("a19")[-1], "回收站 MOVE 到 INBOX")
     # 把邮件4软删回回收站，保持后续单邮箱模式 INBOX=2 的原有基线。
     select(c, "a19b", "INBOX")
-    c.send('a19c UID MOVE 4 Trash')
+    m_in4 = msgid_to_uid(c, "a19bm")
+    c.send(f'a19c UID MOVE {m_in4["msg4@ext.com"]} Trash')
     check(b"a19c OK" in c.read_until_tag("a19c")[-1], "邮件4回到回收站作为基线")
 
     # Trash 内标记删除 + EXPUNGE 必须调用 /trashDelete（而非普通 /delete）。
     select(c, "a20", "Trash")
-    c.send('a21 UID STORE 4 +FLAGS (\\Deleted)')
+    m_tr2 = msgid_to_uid(c, "a20m")
+    u_tr4 = m_tr2["msg4@ext.com"]
+    c.send(f'a21 UID STORE {u_tr4} +FLAGS (\\Deleted)')
     c.read_until_tag("a21")
-    c.send('a22 UID EXPUNGE 4')
+    c.send(f'a22 UID EXPUNGE {u_tr4}')
     lines = c.read_until_tag("a22")
-    check(b"a22 OK" in lines[-1] and any(b"EXPUNGE" in l for l in lines), "Trash EXPUNGE 返回 EXPUNGE")
+    check(b"a22 OK" in lines[-1] and any(l.startswith(b"* ") and l.endswith(b" EXPUNGE") for l in lines), "Trash EXPUNGE 返回 EXPUNGE")
     st = mock_state()
     check(any(4 in batch for batch in st["trash_deleted"]), "回收站 EXPUNGE 调用了 trashDelete")
     check(all(e["emailId"] != 4 for e in st["emails"]), "邮件4已从回收站删除")
@@ -476,10 +516,12 @@ def test_trash_and_custom_folders():
     time.sleep(5.3)  # 外部写入绕过桥接，越过 SELECT 的 5 秒按需同步节流窗口
     s = select(c, "a23", "Trash")
     check(exists_count(s) == len(seeded_ids), f"Trash 复合游标分页拉全 {len(seeded_ids)} 封: {exists_count(s)}")
-    sample_uid = seeded_ids[60]
+    m_seed = msgid_to_uid(c, "a23m")
+    sample_id = seeded_ids[60]
+    sample_uid = m_seed[f"trash{sample_id}@example.com"]
     c.send(f'a24 UID FETCH {sample_uid} (BODY.PEEK[])')
     raw = b"\n".join(c.read_until_tag("a24"))
-    check(f"trash body {sample_uid}".encode() in raw, "回收站内邮件可经 /email/message 获取完整正文")
+    check(f"trash body {sample_id}".encode() in raw, "回收站内邮件可经 /email/message 获取完整正文")
 
     # 重命名中文文件夹、层级父项 LIST、重名冲突在 RENAME 时拦截。
     folder_new = "归档/项目A"
@@ -509,6 +551,86 @@ def test_trash_and_custom_folders():
     check(b"a31 OK" in c.read_until_tag("a31")[-1], "会话保持可用")
     c.send("a32 LOGOUT")
     c.read_until_tag("a32")
+    c.close()
+
+
+
+
+def test_flectar_imap_compatibility():
+    print("== Flectar 兼容：UIDPLUS / 单调 UID / COPYUID ==")
+    c, ok, _ = imap_login(tag="f0")
+    check(ok, "Flectar 兼容测试登录")
+    c.send("f1 CAPABILITY")
+    cap = b"\n".join(c.read_until_tag("f1"))
+    check(b"UIDPLUS" in cap and b"MOVE" in cap, "CAPABILITY 声明 UIDPLUS 与 MOVE")
+
+    # 1. UID EXPUNGE 只清除指定 UID，即使回收站里另一封也被标记了 \Deleted。
+    select(c, "f2", "Trash")
+    uids = uid_fetch_uids(c, "f2u")
+    check(len(uids) >= 2, "Trash 至少有两封可用于安全删除隔离测试")
+    m = msgid_to_uid(c, "f2m")
+    rev = {v: k for k, v in m.items()}
+    u_keep, u_del = uids[0], uids[1]
+    eid_del = int(rev[u_del][len("trash"):-len("@example.com")])
+    eid_keep = int(rev[u_keep][len("trash"):-len("@example.com")])
+    c.send(f"f3 UID STORE {u_keep},{u_del} +FLAGS (\\Deleted)")
+    c.read_until_tag("f3")
+    c.send(f"f4 UID EXPUNGE {u_del}")
+    r4 = c.read_until_tag("f4")
+    check(b"f4 OK" in r4[-1], "回收站 UID EXPUNGE 单封返回 OK（Flectar 永久删除路径）")
+    st = mock_state()
+    check(any(eid_del in batch for batch in st["trash_deleted"]), "trashDelete 收到被指定的邮件 ID")
+    check(all(e["emailId"] != eid_del for e in st["emails"]), "目标邮件已从上游回收站删除")
+    check(any(e["emailId"] == eid_keep for e in st["emails"]) and u_keep in uid_fetch_uids(c, "f4u"), "同被标记 \\Deleted 但未列入 UID EXPUNGE 的邮件未被误删")
+    c.send(f"f4b UID STORE {u_keep} -FLAGS (\\Deleted)")
+    c.read_until_tag("f4b")
+
+    # 2. 单调 IMAP UID：先移入一封 emailId 很大的邮件，再移入 email_id=1 的旧邮件，
+    # 新邮件拿到的 IMAP UID 必须 >= 移动前 UIDNEXT，并在 COPYUID 中准确返回。
+    c.send('f5 CREATE "FlectarBox"')
+    check(b"f5 OK" in c.read_until_tag("f5")[-1], "创建 FlectarBox 测试文件夹")
+    select(c, "f6", "Trash")
+    m_tr = msgid_to_uid(c, "f6m")
+    high_msgid = next(k for k in m_tr if k.startswith("trash"))
+    c.send(f'f7 UID MOVE {m_tr[high_msgid]} "FlectarBox"')
+    check(b"f7 OK" in c.read_until_tag("f7")[-1], "把高 emailId 邮件从回收站恢复并移入 FlectarBox")
+    select(c, "f8", "FlectarBox")
+    st_res = select(c, "f8s", "FlectarBox")
+    m_next1 = re.search(rb"UIDNEXT (\d+)", st_res)
+    prev_uidnext = int(m_next1.group(1)) if m_next1 else 2
+
+    select(c, "f9", "INBOX")
+    m_in = msgid_to_uid(c, "f9m")
+    u1_inbox = m_in["msg1@ext.com"]
+    c.send(f'f10 UID MOVE {u1_inbox} "FlectarBox"')
+    lines10 = c.read_until_tag("f10")
+    tag10 = lines10[-1]
+    m_cuid = re.search(rb"\[COPYUID (\d+) (\d+) (\d+)\]", tag10)
+    check(m_cuid is not None, f"UID MOVE 返回 COPYUID 响应码: {tag10!r}")
+
+    select(c, "f11", "FlectarBox")
+    mb = msgid_to_uid(c, "f11m")
+    u1_new = mb["msg1@ext.com"]
+    u_high = mb[high_msgid]
+    check(u1_new >= prev_uidnext and prev_uidnext > u_high, f"旧 emailId 邮件移入后拿到更大的新 UID: {u1_new} >= {prev_uidnext} > {u_high}")
+    check(m_cuid is not None and int(m_cuid.group(2)) == u1_inbox and int(m_cuid.group(3)) == u1_new, "COPYUID 的源 UID 与目标 UID 准确对应")
+
+    c.send('f12 UID SEARCH HEADER Message-ID "<msg1@ext.com>"')
+    check(c.read_until_tag("f12")[0] == f"* SEARCH {u1_new}".encode(), "SEARCH HEADER Message-ID 在自定义文件夹命中映射 UID")
+
+    # 清理：邮件 1 移回 INBOX，高 ID 邮件移回 Trash，删除空文件夹，保持单邮箱 INBOX 基线。
+    select(c, "f13", "FlectarBox")
+    mb2 = msgid_to_uid(c, "f13m")
+    c.send(f'f14 UID MOVE {mb2["msg1@ext.com"]} INBOX')
+    check(b"f14 OK" in c.read_until_tag("f14")[-1], "测试邮件 1 移回 INBOX")
+    c.send(f'f15 UID MOVE {mb2[high_msgid]} Trash')
+    check(b"f15 OK" in c.read_until_tag("f15")[-1], "高 ID 测试邮件移回 Trash")
+    select(c, "f16", "INBOX")
+    check(exists_count(select(c, "f16s", "INBOX")) == 2, "兼容测试后聚合 INBOX 恢复 2 封基线")
+    c.send('f17 DELETE "FlectarBox"')
+    check(b"f17 OK" in c.read_until_tag("f17")[-1], "删除 FlectarBox 空文件夹")
+    c.send("f18 LOGOUT")
+    c.read_until_tag("f18")
     c.close()
 
 
@@ -720,10 +842,12 @@ def test_idle():
 
     c.send("a5 IDLE")
     check(c.readline().startswith(b"+ idling"), "IDLE 得到 + idling")
-    other.send("o3 UID STORE 1 +FLAGS (\\Flagged)")
+    mo = msgid_to_uid(other, "o2m")
+    ou1 = mo["msg1@ext.com"]
+    other.send(f"o3 UID STORE {ou1} +FLAGS (\\Flagged)")
     other.read_until_tag("o3")
     got = c.readline(timeout=10)
-    check(b"FETCH" in got and b"\\Flagged" in got and b"UID 1" in got, f"IDLE 收到标志变化: {got!r}")
+    check(b"FETCH" in got and b"\\Flagged" in got and f"UID {ou1}".encode() in got, f"IDLE 收到标志变化: {got!r}")
     c.send("DONE")
     check(b"a5 OK" in c.read_until_tag("a5")[-1], "IDLE 以 DONE 结束")
 
@@ -897,6 +1021,7 @@ if __name__ == "__main__":
     else:
         test_imap_multi()
         test_trash_and_custom_folders()
+        test_flectar_imap_compatibility()
         test_single_and_smtp()
         test_idle()
         test_poll_latest()

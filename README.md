@@ -207,6 +207,7 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 | `Trash` 内 `EXPUNGE` / `CLOSE`（或 `UID EXPUNGE`） | 调用 `DELETE /api/email/trashDelete`；是否物理删除邮件记录由上游“同步删除（syncDelete）”设置决定 |
 | `Trash` 中 `MOVE` 到自定义文件夹 | 先调用 `PUT /api/email/restore` 恢复（`isDel: 2 → 0`），再调用 `PUT /api/email/move` 放入目标文件夹 |
 | `Trash` 中 `MOVE` 到 `INBOX` / `Sent` / 邮箱文件夹 | 调用 `/restore` 并按 `folderId=0` 移出原自定义文件夹；cloud-mail 保留邮件原有收发件类型与账号，因此仍回到其原生 `INBOX` 或 `Sent` |
+| `MOVE` / `UID MOVE` 响应与 `COPYUID` | 成功移动后返回 `[COPYUID <UIDVALIDITY> <源UID> <目标UID>]`（移动失败的条目不出现在映射中），便于支持 UIDPLUS 的客户端（如 Flectar Mail）直接定位目标邮件 |
 | `MOVE` 普通邮件 ↔ 自定义文件夹 | 调用 `PUT /api/email/move`（单次自动按上游上限 95 封分批）；自定义文件夹列表不按 `accountId` 或 `type` 过滤，可同时收纳收件事和发件事 |
 | 自定义文件夹 `MOVE` 到 `INBOX` / `Sent` | 通过 `folderId=0` 移出自定义文件夹，邮件回到各自原生默认邮箱 |
 | 默认邮箱之间直接 `MOVE`（如 `INBOX` → `Sent`） | 返回 `NO`：上游不改变邮件的 `type` / `accountId`，不会伪装移动成功 |
@@ -220,6 +221,13 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 - 自定义文件夹名称中的 `/` 会按 IMAP 层级分隔符展示；只有子文件夹的父路径会显示为 `\Noselect \HasChildren`。
 - 中文、emoji 等名称按 RFC 3501 modified UTF-7 编解码；名称长度上限与上游一致（去首尾空白后 1～50 个字符）。
 - 新版 cloud-mail 的列表接口只返回摘要字段，桥接在需要正文、附件或完整头部时通过 `/api/email/message` 按需拉取完整邮件。
+
+IMAP UID 与能力约定：
+
+- 每个文件夹内的 IMAP UID 由桥接独立分配且**严格单调递增**（不直接拿上游 `emailId` 当 UID）：已留在文件夹中的邮件保持原 UID；新进入或移出后再回来的邮件分配更大的新 UID，`UIDNEXT` 永不倒退。
+- 每次桥接进程启动会生成新的 `UIDVALIDITY`，因此重启桥接后客户端会自动重建该文件夹的 UID 映射。
+- `CAPABILITY` 声明 `UIDPLUS`、`MOVE`、`SPECIAL-USE`：支持 `UID EXPUNGE`（只清除指定且已标记 `\Deleted` 的邮件，不会误删其他已标删邮件），因此 Flectar Mail 等要求安全删除的客户端可在回收站单独永久删除邮件。
+- 支持通过 `/api/email/read` 的 `unread` 字段标记未读（`STORE -FLAGS \Seen`），上游接口本身只对收件类型记录未读状态。
 
 > 注意：若 cloud-mail 后台开启了「登录人机验证（Turnstile）」，`/api/login` 需要 `token`，
 > 桥接程序无法代为完成，这种站点需先关闭登录验证。
@@ -257,7 +265,6 @@ WantedBy=multi-user.target
 
 | 能力 | 对应操作 | 实际行为 |
 | --- | --- | --- |
-| 标记未读（清除 `\Seen`） | `STORE -FLAGS (\Seen)`、`STORE FLAGS (...)` 不含 `\Seen` | 返回 `NO [UNSUPPORTED] cloud-mail cannot mark messages unread` |
 | `\Answered`（已回复） | `STORE +FLAGS (\Answered)`、`STORE FLAGS (... \Answered ...)` | 返回 `NO [UNSUPPORTED] cloud-mail does not support \Answered`；`SEARCH ANSWERED` 始终无匹配 |
 | IMAP 草稿上传与 `\Draft` | `APPEND`、`\Draft` | `APPEND` 返回 `NO`；无 `\Draft` 特殊标志（仍可创建普通的自定义文件夹存放已上传或移入的邮件） |
 | 自定义标签 / 关键词 | `STORE +FLAGS ($label)` | 忽略（不保存、不回显） |

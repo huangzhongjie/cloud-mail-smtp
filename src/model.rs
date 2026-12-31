@@ -118,6 +118,9 @@ pub struct EmailItem {
     /// 是否为列表摘要（`full=0`）数据：渲染前需按 emailId 补齐完整记录；不参与反序列化
     #[serde(skip)]
     pub partial: bool,
+    /// 当前文件夹内分配的 IMAP UID（按文件夹单调递增，由 Store 维护）；不参与上游 JSON 解析。
+    #[serde(skip)]
+    pub imap_uid: u64,
 }
 
 /// 地址项（`recipient`/`cc`/`bcc` JSON 中的元素）。
