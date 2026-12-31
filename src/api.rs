@@ -160,6 +160,8 @@ pub struct EmailQuery {
     pub folder_id: Option<u64>,
     /// true 时请求 `folder=trash`（后端对应 isDel=2，且包含全部邮箱和自定义文件夹）
     pub trash: bool,
+    /// true 时请求 `/api/star/list`（用户级星标视图，跨邮箱/跨文件夹，仅含正常邮件）
+    pub star: bool,
 }
 
 impl Default for EmailQuery {
@@ -177,6 +179,7 @@ impl Default for EmailQuery {
             end_date: None,
             folder_id: None,
             trash: false,
+            star: false,
         }
     }
 }
@@ -406,7 +409,12 @@ impl ApiClient {
 
     pub async fn email_list(&self, q: &EmailQuery) -> Result<EmailListData, ApiError> {
         let params = email_list_params(q);
-        let data = self.get("/api/email/list", &params).await?;
+        let path = if q.star {
+            "/api/star/list"
+        } else {
+            "/api/email/list"
+        };
+        let data = self.get(path, &params).await?;
         let resp: EmailListData =
             serde_json::from_value(data).map_err(|e| ApiError::new(500, e.to_string()))?;
         Ok(resp)
@@ -651,6 +659,12 @@ impl ApiClient {
 }
 
 fn email_list_params(q: &EmailQuery) -> Vec<(String, String)> {
+    if q.star {
+        // /api/star/list 按 emailId DESC 翻页（不传 emailId 取首页），响应不含 total。
+        let mut p = vec![("size".into(), q.size.clamp(1, 50).to_string())];
+        append_list_filters(&mut p, q);
+        return p;
+    }
     if q.trash {
         let mut p = vec![
             ("folder".into(), "trash".into()),

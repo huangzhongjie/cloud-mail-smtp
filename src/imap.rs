@@ -773,6 +773,8 @@ impl Session {
             if let Some(f) = folder {
                 if f.key.trash {
                     attrs.push("\\Trash");
+                } else if f.key.starred {
+                    attrs.push("\\Flagged");
                 } else if f.key.folder_id.is_none() && f.key.kind == MailboxKind::Sent {
                     attrs.push("\\Sent");
                 }
@@ -782,6 +784,7 @@ impl Session {
                     .as_ref()
                     .map(|f| {
                         f.key.trash
+                            || f.key.starred
                             || (f.key.folder_id.is_none() && f.key.kind == MailboxKind::Sent)
                     })
                     .unwrap_or(false);
@@ -1405,7 +1408,7 @@ impl Session {
             None => return self.no(tag, "Mailbox does not exist").await,
         };
         let folder_id = match folder.key.folder_id {
-            Some(id) if !folder.key.trash => id,
+            Some(id) if !folder.key.trash && !folder.key.starred => id,
             _ => return self.no(tag, "Built-in mailbox cannot be deleted").await,
         };
         if self.selected.as_ref().and_then(|f| f.key.folder_id) == Some(folder_id) {
@@ -1451,7 +1454,7 @@ impl Session {
             None => return self.no(tag, "Source mailbox does not exist").await,
         };
         let folder_id = match folder.key.folder_id {
-            Some(id) if !folder.key.trash => id,
+            Some(id) if !folder.key.trash && !folder.key.starred => id,
             _ => return self.no(tag, "Built-in mailbox cannot be renamed").await,
         };
         if store
@@ -1529,6 +1532,14 @@ impl Session {
                 .no(
                     tag,
                     "[UNSUPPORTED] COPY is not supported by cloud-mail; use MOVE",
+                )
+                .await;
+        }
+        if dest.key.starred || source.key.starred {
+            return self
+                .no(
+                    tag,
+                    "[UNSUPPORTED] Starred is a virtual view; use STORE +/-FLAGS \\Flagged to star or unstar",
                 )
                 .await;
         }

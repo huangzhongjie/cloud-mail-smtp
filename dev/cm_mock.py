@@ -172,6 +172,24 @@ class Handler(BaseHTTPRequestHandler):
                 if item is None:
                     return self._json(fail("邮件不存在"))
                 return self._json(ok(public_email(item)))
+            if u.path == "/api/star/list":
+                cursor = int(q.get("emailId", "0") or 0)
+                size = max(1, min(int(q.get("size", "50") or 50), 50))
+                rows = [e for e in STATE["emails"] if e["isDel"] == 0 and e["emailId"] in STATE["stars"]]
+                text = q.get("text", "").strip().lower()
+                if text:
+                    rows = [e for e in rows if text in (e.get("subject") or "").lower()]
+                if cursor > 0:
+                    rows = [e for e in rows if e["emailId"] < cursor]
+                rows.sort(key=lambda e: e["emailId"], reverse=True)
+                rows = rows[:size]
+                items = []
+                for e in rows:
+                    it = public_email(e)
+                    it["isStar"] = 1
+                    items.append(it)
+                # 与上游一致：星标列表不返回 total
+                return self._json(ok({"list": items}))
             if u.path == "/api/email/list":
                 is_trash = q.get("folder") == "trash"
                 folder_id = int(q.get("folderId", "0") or 0)

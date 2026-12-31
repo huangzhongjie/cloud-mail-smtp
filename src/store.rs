@@ -43,6 +43,8 @@ pub struct FolderKey {
     pub folder_id: Option<u64>,
     /// 是否为回收站（上游 folder=trash，isDel=2）。
     pub trash: bool,
+    /// 是否为星标虚拟视图（上游 /api/star/list）。
+    pub starred: bool,
 }
 
 impl FolderKey {
@@ -52,6 +54,7 @@ impl FolderKey {
             account_id,
             folder_id: None,
             trash: false,
+            starred: false,
         }
     }
 
@@ -61,6 +64,17 @@ impl FolderKey {
             account_id: None,
             folder_id: None,
             trash: true,
+            starred: false,
+        }
+    }
+
+    pub fn starred() -> Self {
+        Self {
+            kind: MailboxKind::Inbox,
+            account_id: None,
+            folder_id: None,
+            trash: false,
+            starred: true,
         }
     }
 
@@ -70,6 +84,7 @@ impl FolderKey {
             account_id: None,
             folder_id: Some(folder_id),
             trash: false,
+            starred: false,
         }
     }
 }
@@ -367,6 +382,9 @@ impl Store {
 
     pub async fn probe_total(&self, key: FolderKey) -> Result<u64, ApiError> {
         let resp = self.api.email_list(&self.query(key, 0, 1, 0)).await?;
+        if key.starred {
+            return Ok(resp.list.len() as u64);
+        }
         Ok(resp.total)
     }
 
@@ -384,7 +402,8 @@ impl Store {
 
         let mut total: u64;
 
-        if full || prev.is_none() {
+        // 星标列表是实时视图且接口不返回 total，每次都全量对齐避免残留已取消星标的邮件。
+        if full || prev.is_none() || key.starred {
             let (all, t) = self.fetch_all(key).await?;
             items = all;
             total = t;
@@ -471,7 +490,11 @@ impl Store {
             }
             g.insert(key, std::time::Instant::now());
         }
-        let res = if key.kind == MailboxKind::Inbox && !key.trash && key.folder_id.is_none() {
+        let res = if key.kind == MailboxKind::Inbox
+            && !key.trash
+            && !key.starred
+            && key.folder_id.is_none()
+        {
             self.refresh_inbox_latest(key).await
         } else {
             self.refresh_mailbox(key, false).await
@@ -541,7 +564,7 @@ impl Store {
         key: FolderKey,
     ) -> Result<(Vec<EmailItem>, u64), ApiError> {
         // 回收站按 (createTime DESC, emailId DESC) 排序，走顺序复合游标分页。
-        if key.trash {
+        if key.trash || key.starred {
             return self.fetch_all_seq(key).await;
         }
         match self.fetch_all_parallel(key).await {
@@ -591,6 +614,12 @@ impl Store {
         }
         all.sort_by_key(|i| i.email_id);
         all.dedup_by_key(|i| i.email_id);
+        if key.starred {
+            for it in all.iter_mut() {
+                it.is_star = 1;
+            }
+            total = all.len() as u64;
+        }
         Ok((all, total))
     }
 
@@ -770,6 +799,33 @@ impl Store {
             self.api.star_cancel(id).await?;
         }
         self.patch_item_any(id, |it| it.is_star = if flagged { 1 } else { 0 });
+        let star_key = FolderKey::starred();
+        if let Some(prev) = self.snapshot(star_key) {
+            let mut items: Vec<EmailItem> = prev
+                .items
+                .iter()
+                .filter(|i| i.email_id != id)
+                .cloned()
+                .collect();
+            if flagged {
+                let found = self
+                    .snapshots
+                    .read()
+                    .unwrap()
+                    .values()
+                    .flat_map(|s| s.items.iter())
+                    .find(|i| i.email_id == id)
+                    .cloned();
+                if let Some(mut it) = found {
+                    it.is_star = 1;
+                    it.partial = true;
+                    items.push(it);
+                }
+            }
+            let total = items.len() as u64;
+            let snap = self.build_snapshot(star_key, items, total);
+            self.snapshots.write().unwrap().insert(star_key, snap);
+        }
         self.signal();
         Ok(())
     }
@@ -1128,6 +1184,7 @@ impl Store {
                     }
                     let res = if key.kind == MailboxKind::Inbox
                         && !key.trash
+                        && !key.starred
                         && key.folder_id.is_none()
                         && !key_full
                         && !reconcile
@@ -1168,7 +1225,7 @@ impl Store {
 fn build_email_query(key: FolderKey, email_id: u64, size: u32, time_sort: i32) -> EmailQuery {
     EmailQuery {
         kind: key.kind.kind(),
-        account_id: if key.folder_id.is_some() || key.trash {
+        account_id: if key.folder_id.is_some() || key.trash || key.starred {
             None
         } else {
             key.account_id
@@ -1178,6 +1235,7 @@ fn build_email_query(key: FolderKey, email_id: u64, size: u32, time_sort: i32) -
         size,
         folder_id: key.folder_id.filter(|id| *id > 0),
         trash: key.trash,
+        star: key.starred,
         ..Default::default()
     }
 }
@@ -1213,6 +1271,10 @@ fn build_folder_list(
             out.push(Folder {
                 name: "Trash".to_string(),
                 key: FolderKey::trash(),
+            });
+            out.push(Folder {
+                name: "Starred".to_string(),
+                key: FolderKey::starred(),
             });
             let mut accs = accounts.to_vec();
             accs.sort_by_key(|a| a.account_id);
@@ -1365,6 +1427,9 @@ mod tests {
         assert!(names.contains(&"Trash"));
         assert!(names.contains(&"工作"));
         assert!(names.contains(&"Folders/Trash"));
+        assert!(names.contains(&"Starred"));
+        let star = multi.iter().find(|f| f.name == "Starred").unwrap();
+        assert!(star.key.starred);
         let trash = multi.iter().find(|f| f.name == "Trash").unwrap();
         assert!(trash.key.trash);
         let custom_trash = multi.iter().find(|f| f.name == "Folders/Trash").unwrap();

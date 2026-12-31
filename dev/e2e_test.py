@@ -354,6 +354,54 @@ def test_imap_multi():
     c.close()
 
 
+
+def test_starred_folder():
+    print("== 星标邮箱 Starred ==")
+    c, ok, _ = imap_login(tag="s")
+    check(ok, "星标测试登录")
+    c.send('l1 LIST "" "Starred"')
+    ll = b"\n".join(c.read_until_tag("l1"))
+    check(b'"Starred"' in ll and b"\\Flagged" in ll, "LIST 单独匹配 Starred 属性")
+
+    s_sel = select(c, "s2", "Starred")
+    m0 = msgid_to_uid(c, "s2m")
+    check(exists_count(s_sel) == len(m0) and len(m0) >= 1 and "sent3@example.com" in m0, "Starred 初始显示已加星的邮件")
+
+    select(c, "s3", "INBOX")
+    m_in = msgid_to_uid(c, "s3m")
+    u2_in = m_in["msg2@ext.com"]
+    c.send(f"s4 UID STORE {u2_in} +FLAGS (\\Flagged)")
+    c.read_until_tag("s4")
+    s_sel2 = select(c, "s5", "Starred")
+    m1 = msgid_to_uid(c, "s5m")
+    check("msg2@ext.com" in m1 and "sent3@example.com" in m1, "加星后 Starred 实时包含邮件 2")
+
+    u2_star = m1["msg2@ext.com"]
+    c.send(f"s6 UID STORE {u2_star} -FLAGS (\\Flagged)")
+    c.read_until_tag("s6")
+    s_sel3 = select(c, "s7", "Starred")
+    check("msg2@ext.com" not in msgid_to_uid(c, "s7m") and 2 not in mock_state()["stars"], "取消星标后邮件从 Starred 与上游星标集合移除")
+    emap = {e["emailId"]: e for e in mock_state()["emails"]}
+    check(emap[2]["isDel"] == 0, "取消星标不会删除原邮件")
+    select(c, "s8", "INBOX")
+    check("msg2@ext.com" in msgid_to_uid(c, "s8m"), "邮件 2 仍在原 INBOX")
+
+    m_in2 = msgid_to_uid(c, "s8m2")
+    c.send(f's9 UID MOVE {m_in2["msg2@ext.com"]} Starred')
+    check(b"s9 NO" in c.read_until_tag("s9")[-1], "MOVE 到 Starred 明确返回 NO")
+
+    c.send('s10 CREATE "Starred"')
+    check(b"s10 OK" in c.read_until_tag("s10")[-1], "上游可建同名自定义文件夹 Starred")
+    c.send('s11 LIST "" "*Starred"')
+    l11 = b"\n".join(c.read_until_tag("s11"))
+    check(b'"Folders/Starred"' in l11 and b'"Starred"' in l11, "同名自定义文件夹映射到 Folders/Starred 不遮蔽内置星标")
+    c.send('s12 DELETE "Folders/Starred"')
+    check(b"s12 OK" in c.read_until_tag("s12")[-1], "清理测试自定义文件夹")
+
+    c.send("s99 LOGOUT")
+    c.read_until_tag("s99")
+    c.close()
+
 # ---------------- 回收站与自定义文件夹 ----------------
 
 def imap_utf7_encode(s):
@@ -1020,6 +1068,7 @@ if __name__ == "__main__":
         test_tls()
     else:
         test_imap_multi()
+        test_starred_folder()
         test_trash_and_custom_folders()
         test_flectar_imap_compatibility()
         test_single_and_smtp()

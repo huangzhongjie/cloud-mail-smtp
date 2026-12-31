@@ -192,12 +192,20 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 | 登录名 | 模式 | 文件夹 |
 | --- | --- | --- |
 | `admin@example.com*` | 单邮箱 | `INBOX`、`Sent`（仅该邮箱的默认邮箱） |
-| `admin@example.com` | 多邮箱（文件夹） | `INBOX`、`Sent`（全部邮箱聚合）、`Trash`（带 `\Trash` 属性）<br>`admin@example.com`、`Sent:admin@example.com`<br>`alias@example.com`、`Sent:alias@example.com` …每个邮箱一组<br>以及该用户的全部自定义文件夹 |
+| `admin@example.com` | 多邮箱（文件夹） | `INBOX`、`Sent`（全部邮箱聚合）、`Trash`（带 `\Trash` 属性）、`Starred`（带 `\Flagged` 属性）<br>`admin@example.com`、`Sent:admin@example.com`<br>`alias@example.com`、`Sent:alias@example.com` …每个邮箱一组<br>以及该用户的全部自定义文件夹 |
 
-> 回收站接口和自定义文件夹在 cloud-mail 中都是**用户级、跨邮箱**数据（回收站接口不支持按 `accountId` 过滤）。
+> 回收站接口、星标列表和自定义文件夹在 cloud-mail 中都是**用户级、跨邮箱**数据（回收站接口不支持按 `accountId` 过滤）。
 > 为避免单邮箱登录时混入其他邮箱的数据，`user@example.com*` 只暴露该邮箱的默认 `INBOX` / `Sent`。
 
-#### 回收站与自定义文件夹行为
+#### 星标（Starred）行为
+
+- `Starred` 是虚拟视图而非上游自定义文件夹：数据源为 `/api/star/list`，只列出未进回收站（`isDel=0`）且已加星的邮件；跨账号、跨收/发件类型，也可同时出现在原邮箱里。
+- 在任何邮箱用 `STORE +FLAGS (\Flagged)` 加星、`-FLAGS (\Flagged)` 取消星标，会调用 `/api/star/add`、`/api/star/cancel` 与网页端同步；在 `Starred` 内取消星标只会把它移出该视图，不会删除邮件。
+- 上游星标接口只接受单封 `emailId`，桥接对多封 `STORE` 循环调用并逐条更新本地缓存。
+- `Starred` 不支持作为 `MOVE` 源或目标（避免把“打标签”误当“移目录”导致源邮件丢失/状态错乱），也不允许 `RENAME`/`DELETE`；在其中执行普通 `EXPUNGE` 会将邮件软删进回收站。
+- 单邮箱 `邮箱*` 模式不暴露跨邮箱聚合的 `Starred`（与 `Trash` 一致），多邮箱模式默认暴露。
+
+### 回收站与自定义文件夹行为
 
 | IMAP 操作 | 桥接行为 |
 | --- | --- |
@@ -217,7 +225,7 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 
 命名与编码约定：
 
-- 自定义文件夹默认以其 cloud-mail 名称出现在 `LIST` 中；若名称与 `INBOX` / `Sent` / `Trash` / 邮箱虚拟文件夹不区分大小写地重名，会自动映射到 `Folders/<原名>` 下，保证内置邮箱不被遮蔽。
+- 自定义文件夹默认以其 cloud-mail 名称出现在 `LIST` 中；若名称与 `INBOX` / `Sent` / `Trash` / `Starred` / 邮箱虚拟文件夹不区分大小写地重名，会自动映射到 `Folders/<原名>` 下，保证内置邮箱不被遮蔽。
 - 自定义文件夹名称中的 `/` 会按 IMAP 层级分隔符展示；只有子文件夹的父路径会显示为 `\Noselect \HasChildren`。
 - 中文、emoji 等名称按 RFC 3501 modified UTF-7 编解码；名称长度上限与上游一致（去首尾空白后 1～50 个字符）。
 - 新版 cloud-mail 的列表接口只返回摘要字段，桥接在需要正文、附件或完整头部时通过 `/api/email/message` 按需拉取完整邮件。
@@ -266,7 +274,7 @@ WantedBy=multi-user.target
 | 能力 | 对应操作 | 实际行为 |
 | --- | --- | --- |
 | `\Answered`（已回复） | `STORE +FLAGS (\Answered)`、`STORE FLAGS (... \Answered ...)` | 返回 `NO [UNSUPPORTED] cloud-mail does not support \Answered`；`SEARCH ANSWERED` 始终无匹配 |
-| IMAP 草稿上传与 `\Draft` | `APPEND`、`\Draft` | `APPEND` 返回 `NO`；无 `\Draft` 特殊标志（仍可创建普通的自定义文件夹存放已上传或移入的邮件） |
+| 草稿箱（网页端 `Drafts` / `\Drafts`） | `Drafts` 邮箱、`\Drafts` 属性、`APPEND` 上传草稿、上游草稿同步 | 上游网页端草稿只保存在浏览器的本地 IndexedDB，服务端没有草稿表和保存草稿接口，因此桥接既不提供虚假的 `Drafts` 目录，`APPEND` 也返回 `NO`（可在客户端本地草稿箱保存草稿） |
 | 自定义标签 / 关键词 | `STORE +FLAGS ($label)` | 忽略（不保存、不回显） |
 | `COPY` | `COPY` / `UID COPY` | 返回 `NO [UNSUPPORTED]`；上游无复制接口，请使用 `MOVE` |
 | `\Recent` | `SELECT` / `STATUS` 的 `RECENT` | 恒为 `0` |
